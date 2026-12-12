@@ -57,6 +57,13 @@ validate 的 --stubs/--chapters/--bank 分段模式由 ui 在 3a 实现，供各
 - 2026-12-12 20:45（新会话 lead）：用户确认 SPEC v1（大纲+功能，ask_user_question 答复"确认，开工"）；
   flash 模型 dsh-opencode-go/deepseek-v4.1-flash 本会话可用。SPEC 确认门禁通过，3a–3j 并行开工。
   SPEC_BASE=5f42c23 不变；当前 HEAD=3e408f1。
+- 2026-12-12 21:40：3a–3j 全部完成（10 个 flash 子代理，各自本地提交+自查证据）。集成首轮 FULL 冒烟 31/37，
+  AC6 顶栏 375px 溢出 125px（CJK 字体下暴露）→ ui 修复 6c3c9ea → 复跑 37/37 绿。
+- 2026-12-12 22:12：fresh reviewer 独立审查（5f42c23..6c3c9ea）：P0=0/P1=1/P2=5。
+  修复：875602c（content 口径+demo 引用）/8df2037（ui 存储防御+validate 反向断言）/d03be2e（demo 对比度+热区）。
+- 2026-12-12 23:20：reviewer Round 2 复核 6 条全部闭环；新 P2（内容 SVG 图注对比度）→ 80ff765；
+  ch14 插座图标签裁切 → 1ae0710。最终门禁：validate 7/7 WARN 0 + FULL 冒烟 37/37，exit 0。
+- 2026-12-12 23:35：步骤 7 验收包 v1 完成（.ai/diangong-course/ACCEPTANCE.md）；按任务预授权执行步骤 8 部署。
 - 2026-12-12 20:35：用户已在 profile 开通 dsh-opencode-go/deepseek-v4.1-flash，但子代理模型授权为会话级持久快照，
   本会话（创建时仅 qwen4-max）及其子代理树无法使用 flash（源码依据：dsh-tool-subagent/lib/model-selection-settings.js）。
   已写交接文档 .ai/diangong-course/HANDOFF.md：新顶层会话可记录新授权并继续 3a–3j；或经用户同意在本会话用 qwen4-max 子代理。
