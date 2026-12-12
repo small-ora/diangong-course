@@ -157,8 +157,8 @@
       scope + ' .dg-btn:hover{border-color:var(--accent,#2563EB);}',
       scope + ' .dg-btn:active{transform:translateY(1px);}',
       scope + ' .dg-btn:focus-visible{outline:3px solid var(--accent-soft,#E3ECFD);outline-offset:2px;}',
-      scope + ' .dg-btn[aria-pressed="true"]{background:var(--accent-soft,#E3ECFD);border-color:var(--accent,#2563EB);color:var(--accent,#2563EB);}',
-      scope + ' .dg-btn--primary{background:var(--accent,#2563EB);border-color:var(--accent,#2563EB);color:var(--card,#FFFFFF);}',
+      scope + ' .dg-btn[aria-pressed="true"]{background:var(--accent-soft,#E3ECFD);border-color:var(--accent,#2563EB);color:var(--accent-ink,#1D4ED8);}',
+      scope + ' .dg-btn--primary{background:var(--accent,#2563EB);border-color:var(--accent,#2563EB);color:var(--on-strong,#FFFFFF);}',
       scope + ' .dg-btn[hidden]{display:none !important;}',
       scope + ' .dg-seg{display:flex;flex-wrap:wrap;gap:8px;}',
       scope + ' .dg-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:10px;margin-top:14px;}',
@@ -470,7 +470,7 @@
     var mx = (hx + cx) / 2;
     var my = (hy + cy) / 2;
     return '<g class="dg-switch" data-switch="' + n + '" role="button" tabindex="0" aria-label="开关 S' + n + '">' +
-      '<circle class="dg-hit" cx="' + mx + '" cy="' + my + '" r="30"></circle>' +
+      '<circle class="dg-hit" cx="' + mx + '" cy="' + my + '" r="38"></circle>' +
       '<line class="dg-lever dg-lever--closed" x1="' + hx + '" y1="' + hy + '" x2="' + cx + '" y2="' + cy + '"></line>' +
       '<line class="dg-lever dg-lever--open" x1="' + hx + '" y1="' + hy + '" x2="' + ox + '" y2="' + oy + '"></line>' +
       '<circle class="dg-contact" cx="' + hx + '" cy="' + hy + '" r="3.5"></circle>' +
