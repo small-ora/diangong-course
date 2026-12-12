@@ -1,0 +1,45 @@
+# PLAN v1 — 低压电工课程网站（对应 docs/SPEC.md v1）
+
+执行模型：lead 调度；实现由子代理完成（用户指定 deepseek-v4.1-flash-1017，待授权；
+未授权前不开工实现，lead 先完成步骤 0–2）。所有子代理 prompt 自包含：先读 docs/SPEC.md 对应节 + 本表写范围。
+
+## 步骤
+
+| # | 主题 | Owner | 写范围 | 验证 | 回滚点 |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 仓库初始化+README+.gitignore | lead | 根 | git log | main 基线 |
+| 1 | SPEC 冻结 | lead | docs/SPEC.md | 单独 commit=SPEC_BASE | SPEC_BASE |
+| 2 | 骨架：index.html+17 章占位+2 题库占位+4 demo 占位+workflow+PLAN | lead | index.html, data/**占位, assets/js/demos/**占位, .github/**, docs/PLAN.md | node --check 全部占位 js | commit S2 |
+| 3a | UI 壳：style.css/app.js/validate.mjs（可改 index.html DOM，保留 script 清单） | ui 子代理 | assets/css/style.css, assets/js/app.js, tools/validate.mjs, index.html(DOM) | node --check + validate（占位数据下项 2/3 允许 SKIP 模式：--stubs）+ 浏览器冒烟 | commit S3a |
+| 3b | 内容 ch01–06 | content-a | data/chapters/ch01..06.js | node --check + validate --chapters ch01-ch06 | commit S3b |
+| 3c | 内容 ch07–12 | content-b | data/chapters/ch07..12.js | 同上 ch07-ch12 | commit S3c |
+| 3d | 内容 ch13–17 | content-c | data/chapters/ch13..17.js | 同上 ch13-ch17 | commit S3d |
+| 3e | 题库 A（ch01–08, q0001–0199, ≥160 题） | quiz-a | data/questions/qbank-a.js | node --check + validate --bank a | commit S3e |
+| 3f | 题库 B（ch09–17, q0200–0399, ≥160 题） | quiz-b | data/questions/qbank-b.js | 同上 --bank b | commit S3f |
+| 3g | demo circuits.js（3 个） | demo-a | assets/js/demos/circuits.js | node --check + Playwright 单 demo 挂载 | commit S3g |
+| 3h | demo safety.js（4 个） | demo-b | assets/js/demos/safety.js | 同上 | commit S3h |
+| 3i | demo motor.js（5 个） | demo-c | assets/js/demos/motor.js | 同上 | commit S3i |
+| 3j | demo tools.js（4 个） | demo-d | assets/js/demos/tools.js | 同上 | commit S3j |
+| 4 | 集成：全量 validate + Playwright FULL 冒烟 + 修复回路（问题退回对应 owner） | lead（修复可派 fix 子代理） | 视问题归属 | VALIDATION_FULL 全绿 + 截图证据 | commit S4 |
+| 5 | 独立审查（fresh reviewer，只读，SPEC_BASE..HEAD） | reviewer 子代理 | 无（只读） | REVIEW.md + P0/P1 处置 | — |
+| 6 | 修复审查发现 + 复跑门禁 | lead/fix 子代理 | 视 finding | FULL 复绿 | commit S6 |
+| 7 | 人工验收包（含 SPEC 确认、授权记录）；用户已授权 push+部署 | lead | .ai/**（不入库） | ACCEPTANCE.md | — |
+| 8 | 合入 main → gh repo create --push → Pages(workflow) → run watch → curl 200 | lead | git 远端 | gh run + curl 证据 | revert+push 自动回滚 |
+| 9 | 交付：URL+功能清单+验收摘要+截图 | lead | — | 最终消息 | — |
+
+3a–3j 并行（写范围互不重叠；ui 依赖骨架占位即可开工，内容/demo/题库不依赖 ui 完成）。
+validate 的 --stubs/--chapters/--bank 分段模式由 ui 在 3a 实现，供各 owner 自验；集成时跑全量。
+
+## 重分级触发
+
+超出写范围 / 改数据契约 / 新增依赖或外链 / 工作量翻倍 → 停止，回 SPEC 升版本并经用户确认。
+
+## 人工门禁
+
+- SPEC 确认 + flash 模型开通（开工前，一并问用户）。
+- push/部署：任务已明确授权（记录于 ACCEPTANCE.md）。
+- 删仓库：未授权，不做。
+
+## 执行记录
+
+- 2026-12-12：步骤 0–2 由 lead 完成（见 git log）。用户选择"暂停等 flash 模型开通"，3a–3j 待命。
