@@ -43,3 +43,6 @@ validate 的 --stubs/--chapters/--bank 分段模式由 ui 在 3a 实现，供各
 ## 执行记录
 
 - 2026-12-12：步骤 0–2 由 lead 完成（见 git log）。用户选择"暂停等 flash 模型开通"，3a–3j 待命。
+- 2026-12-12 20:35：用户已在 profile 开通 dsh-opencode-go/deepseek-v4.1-flash，但子代理模型授权为会话级持久快照，
+  本会话（创建时仅 qwen4-max）及其子代理树无法使用 flash（源码依据：dsh-tool-subagent/lib/model-selection-settings.js）。
+  已写交接文档 .ai/diangong-course/HANDOFF.md：新顶层会话可记录新授权并继续 3a–3j；或经用户同意在本会话用 qwen4-max 子代理。
