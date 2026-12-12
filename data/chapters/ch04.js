@@ -26,8 +26,8 @@ registerChapter({
 <circle cx="320" cy="150" r="30" fill="none" style="stroke:#B91C1C" stroke-width="3"/>\
 <circle cx="320" cy="150" r="7" style="fill:#B91C1C"><animate attributeName="opacity" values="1;0.35;1" dur="1.8s" repeatCount="indefinite"/></circle>\
 <text x="332" y="146" font-size="13" style="fill:var(--text,#0F172A)">故障点</text>\
-<text x="402" y="152" font-size="13" style="fill:#B45309">4m（室内禁区）</text>\
-<text x="452" y="152" font-size="13" style="fill:#B91C1C">8m（室外禁区）</text>\
+<text x="402" y="152" font-size="13" style="fill:var(--amber-ink,#92400E)">4m（室内禁区）</text>\
+<text x="452" y="152" font-size="13" style="fill:var(--danger-ink,#991B1B)">8m（室外禁区）</text>\
 <path d="M 260 150 L 276 150" stroke-width="2" style="stroke:var(--text-dim,#51607A)"/>\
 <path d="M 244 150 L 260 150" stroke-width="2" style="stroke:var(--text-dim,#51607A)"/>\
 <circle cx="244" cy="150" r="3" style="fill:var(--text-dim,#51607A)"/>\
