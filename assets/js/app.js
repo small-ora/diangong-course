@@ -185,16 +185,69 @@
   /* ============================================================
    * 持久化（localStorage 键 dg.v1）
    * ============================================================ */
+  /* localStorage 里可能是"合法 JSON 但语义损坏"的数据（null 元素、字符串、
+     结构错误的映射值）。这里统一规范化：结构错误的条目/值直接丢弃，其余字段
+     清洗为安全类型；正常数据经清洗后保持原值不变。 */
+  function isStoreObject(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
+  function toStoreNumber(v) { var n = Number(v); return isFinite(n) ? n : null; }
+  function sanitizeHistory(raw) {
+    if (!Array.isArray(raw)) return [];
+    var out = [];
+    for (var i = 0; i < raw.length; i++) {
+      var rec = raw[i];
+      if (!isStoreObject(rec)) continue;              /* null / 数组 / 原始值 */
+      var at = toStoreNumber(rec.at);
+      var score = toStoreNumber(rec.score);
+      if (at === null || score === null) continue;    /* 缺必要字段的条目无法展示 */
+      var correct = toStoreNumber(rec.correct);
+      var total = toStoreNumber(rec.total);
+      var durationSec = toStoreNumber(rec.durationSec);
+      rec.at = at;
+      rec.score = score;
+      rec.correct = correct === null ? 0 : correct;
+      rec.total = total === null ? 0 : total;
+      rec.durationSec = durationSec === null ? 0 : durationSec;
+      rec.pass = !!rec.pass;
+      rec.auto = !!rec.auto;
+      rec.wrongIds = Array.isArray(rec.wrongIds) ? rec.wrongIds.filter(function (id) { return typeof id === 'string'; }) : [];
+      out.push(rec);
+    }
+    return out;
+  }
+  function sanitizeCompleted(raw) {
+    var out = {};
+    if (!isStoreObject(raw)) return out;
+    for (var k in raw) {
+      if (!Object.prototype.hasOwnProperty.call(raw, k)) continue;
+      /* 完成标记写入的是时间戳；非数字（如字符串 "x"）视为损坏并丢弃 */
+      if (typeof raw[k] !== 'number' || !isFinite(raw[k]) || raw[k] <= 0) continue;
+      out[k] = raw[k];
+    }
+    return out;
+  }
+  function sanitizeWrong(raw) {
+    var out = {};
+    if (!isStoreObject(raw)) return out;
+    for (var k in raw) {
+      if (!Object.prototype.hasOwnProperty.call(raw, k)) continue;
+      var rec = raw[k];
+      if (!isStoreObject(rec)) continue;              /* 非法值丢弃 */
+      var n = toStoreNumber(rec.n);
+      var at = toStoreNumber(rec.at);
+      out[k] = { n: n === null ? 1 : Math.max(1, Math.floor(n)), at: at === null || at < 0 ? 0 : at };
+    }
+    return out;
+  }
   function loadStore() {
     var data = null;
     try {
       var raw = window.localStorage ? window.localStorage.getItem(STORE_KEY) : null;
       if (raw) data = JSON.parse(raw);
     } catch (e) { data = null; }
-    store = Object.assign({}, DEFAULT_STORE, data && typeof data === 'object' ? data : {});
-    if (!store.completed || typeof store.completed !== 'object') store.completed = {};
-    if (!store.wrong || typeof store.wrong !== 'object') store.wrong = {};
-    if (!Array.isArray(store.history)) store.history = [];
+    store = Object.assign({}, DEFAULT_STORE, isStoreObject(data) ? data : {});
+    store.completed = sanitizeCompleted(store.completed);
+    store.wrong = sanitizeWrong(store.wrong);
+    store.history = sanitizeHistory(store.history);
     if (['auto', 'light', 'dark'].indexOf(store.theme) < 0) store.theme = 'auto';
     if (typeof store.lastChapter !== 'string') store.lastChapter = '';
   }
@@ -1310,13 +1363,19 @@
   function examStartHTML() {
     var pool = questionPool();
     var total = pool.judges.length + pool.singles.length;
-    var hist = store.history.slice(0, 10);
+    var hist = Array.isArray(store.history) ? store.history.slice(0, 10) : [];
     var histHtml = hist.length
       ? '<ol class="history-list">' + hist.map(function (h) {
-        return '<li class="history-row"><span class="history-date">' + esc(fmtDate(h.at)) + '</span>' +
-          '<span class="history-score">' + esc(h.score) + ' 分</span>' +
-          '<span class="history-pass ' + (h.pass ? 'ok' : 'bad') + '">' + (h.pass ? '及格' : '未及格') + '</span>' +
-          '<span class="history-meta">' + esc(h.total) + ' 题 · ' + esc(fmtDuration(h.durationSec)) + '</span></li>';
+        /* 防御：即使 store 后来被外部改写，渲染也不因单条记录形状异常而整页崩溃 */
+        var rec = isStoreObject(h) ? h : {};
+        var at = toStoreNumber(rec.at);
+        var score = toStoreNumber(rec.score);
+        var totalN = toStoreNumber(rec.total);
+        var dur = toStoreNumber(rec.durationSec);
+        return '<li class="history-row"><span class="history-date">' + esc(at === null ? '—' : fmtDate(at)) + '</span>' +
+          '<span class="history-score">' + esc(score === null ? '—' : score) + ' 分</span>' +
+          '<span class="history-pass ' + (rec.pass ? 'ok' : 'bad') + '">' + (rec.pass ? '及格' : '未及格') + '</span>' +
+          '<span class="history-meta">' + esc(totalN === null ? 0 : totalN) + ' 题 · ' + esc(fmtDuration(dur === null ? 0 : dur)) + '</span></li>';
       }).join('') + '</ol>'
       : '<div class="empty-inline">' + icon('info') + '<p>还没有考试记录，完成第一场模拟考后会显示在这里（保留最近 10 次）。</p></div>';
 

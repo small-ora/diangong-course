@@ -466,6 +466,7 @@ function checkQuestionBank(scopeBank) {
 function checkDemoRefs(fullRefs) {
   const errors = [];
   const ids = Object.keys(demos);
+  const referencedDemos = new Set();
   for (const id of EXPECTED_DEMOS) if (!ids.includes(id)) errors.push(`缺少演示注册：${id}`);
   const extra = ids.filter((id) => !EXPECTED_DEMOS.includes(id));
   if (extra.length) warn(`存在规格之外的演示 id：${extra.join(', ')}`);
@@ -480,14 +481,22 @@ function checkDemoRefs(fullRefs) {
       for (const sec of ch.sections || []) {
         for (const b of sec.blocks || []) {
           if (!b) continue;
-          if (b.t === 'demo' && b.id && !demos[b.id]) errors.push(`${ch.id}/${sec.id}: 引用了未注册的演示 ${b.id}`);
+          if (b.t === 'demo' && b.id) {
+            referencedDemos.add(b.id);
+            if (!demos[b.id]) errors.push(`${ch.id}/${sec.id}: 引用了未注册的演示 ${b.id}`);
+          }
           if (b.t === 'quiz' && Array.isArray(b.qids)) for (const qid of b.qids) qids.add(qid);
         }
       }
     }
     for (const qid of qids) if (!qmap.has(qid)) errors.push(`章节 quiz 引用了不存在的题目 ${qid}`);
+    /* 反向断言（SPEC §10 项 4 / AC3）：16 个演示每个至少被 1 章引用，缺失即 FAIL */
+    for (const id of EXPECTED_DEMOS) {
+      if (!referencedDemos.has(id)) errors.push(`演示 ${id} 未被任何章节引用（SPEC §10 项 4 / §5.3：16 demo 均须被章节引用）`);
+    }
   }
-  const detail = `已注册 ${ids.length} / 16 个演示${fullRefs ? '；章节 demo/quiz 引用已校验' : ''}`;
+  const detail = `已注册 ${ids.length} / 16 个演示` +
+    (fullRefs ? `；章节 demo/quiz 引用已校验（demo 已引用 ${EXPECTED_DEMOS.filter((id) => referencedDemos.has(id)).length} / 16）` : '');
   addResult(4, errors.length ? 'FAIL' : 'PASS', errors.length ? `${detail}；${shortList(errors, 10)}` : detail);
 }
 
