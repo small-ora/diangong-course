@@ -42,6 +42,20 @@
   var EXAM_SPEC = { judges: 60, singles: 40, minutes: 90, pass: 80, target: 100 };
   var DEFAULT_STORE = { v: 1, completed: {}, wrong: {}, history: [], lastChapter: '', theme: 'auto' };
 
+  /* 多设备同步（SPEC §14）：离线优先，localStorage 仍是唯一真相源。
+     SYNC_ENDPOINT 是唯一允许的外部请求端点（validate 项 6 白名单）。 */
+  var SYNC_ENDPOINT = 'https://sync.zhencheng.win';
+  var SYNC_STORE_KEY = 'dg.sync';
+  var SYNC_KEY_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  var SYNC_KEY_LEN = 10;
+  var SYNC_DEBOUNCE_MS = 2500;
+  var SYNC_TIMEOUT_MS = 10000;
+  var SYNC_BACKOFF_MS = [15000, 30000, 60000, 300000];
+  var SYNC_CONFLICT_RETRIES = 3;
+  /* 远端/本地数据里不允许作为 map 键的危险属性名（防原型污染） */
+  var SYNC_UNSAFE_KEYS = ['__proto__', 'constructor', 'prototype'];
+  function syncSafeKey(k) { return SYNC_UNSAFE_KEYS.indexOf(k) < 0; }
+
   var store = null;
   var chapters = [];                 /* 按 num 升序 */
   var qmap = Object.create(null);    /* qid -> question */
@@ -54,6 +68,30 @@
   var toastSeq = 0;
   var hasRendered = false;
   var reducedMotionQuery = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
+
+  /* 同步运行时状态：持久化字段只有 { key, rev, lastSyncAt, enabled }（dg.sync） */
+  var syncCfg = { key: '', rev: 0, lastSyncAt: 0, enabled: false };
+  var syncState = {
+    status: 'off',            /* off | idle | syncing | offline | retry */
+    busy: false,
+    bindBusy: false,
+    dirty: false,             /* 本地有尚未确认送达服务端的变更 */
+    queued: '',               /* 当前同步操作结束后的待执行操作：'' | 'full' | 'push' */
+    retryCount: 0,
+    retryDelay: 0,
+    retryAt: 0,
+    retryTimer: 0,
+    debounceTimer: 0,
+    abort: null,
+    epoch: 0,                 /* 关闭/切换同步码时递增，作废所有在途异步流程 */
+    warned: false,            /* 每轮失败只 console.warn 一次 */
+    lastError: '',            /* 'conflict' | 'rate' | '' */
+    lastSyncedPayload: '',    /* 最近一次确认与服务端一致的 payload 串（用于跳过仅 theme 变更） */
+    localVersion: 0,
+    inited: false
+  };
+  var syncUi = { open: false, view: 'main', confirm: null, pendingKey: '', inputKey: '', error: '', opener: null };
+  var syncSuppressSave = 0;
 
   /* ============================================================
    * 通用工具
@@ -170,6 +208,7 @@
       flag: '<path d="M4 21V4h11l-1.5 4H20l-1.5 4H20l-2 4H4"/>',
       chevron: '<path d="m9 6 6 6-6 6"/>',
       shield: '<path d="M12 3 5 6v5c0 4.5 3 8 7 10 4-2 7-5.5 7-10V6l-7-3z"/>',
+      copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>',
       info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>'
     };
     return '<svg class="icon' + (cls ? ' ' + cls : '') + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">' + (paths[name] || '') + '</svg>';
@@ -219,6 +258,7 @@
     if (!isStoreObject(raw)) return out;
     for (var k in raw) {
       if (!Object.prototype.hasOwnProperty.call(raw, k)) continue;
+      if (!syncSafeKey(k)) continue;                  /* 防 __proto__ 等原型污染键 */
       /* 完成标记写入的是时间戳；非数字（如字符串 "x"）视为损坏并丢弃 */
       if (typeof raw[k] !== 'number' || !isFinite(raw[k]) || raw[k] <= 0) continue;
       out[k] = raw[k];
@@ -230,6 +270,7 @@
     if (!isStoreObject(raw)) return out;
     for (var k in raw) {
       if (!Object.prototype.hasOwnProperty.call(raw, k)) continue;
+      if (!syncSafeKey(k)) continue;                  /* 防 __proto__ 等原型污染键 */
       var rec = raw[k];
       if (!isStoreObject(rec)) continue;              /* 非法值丢弃 */
       var n = toStoreNumber(rec.n);
@@ -256,6 +297,12 @@
       store.v = 1;
       if (window.localStorage) window.localStorage.setItem(STORE_KEY, JSON.stringify(store));
     } catch (e) { /* 隐私模式等场景静默降级 */ }
+    /* 同步调度统一挂在 saveStore 之后：本机任何学习数据变更都会触发 2.5s 防抖推送；
+       同步引擎自身应用远端合并时用 saveStoreInternal() 抑制回推。 */
+    if (!syncSuppressSave) {
+      syncState.localVersion++;
+      scheduleSyncPush();
+    }
   }
   function completedCount() {
     var n = 0;
@@ -523,7 +570,8 @@
     return '<div class="footer-inner">' +
       '<p>本站为低压电工作业（特种作业操作证）考证自学辅助资料，依据公开培训大纲整理，不替代官方教材与培训机构课程。</p>' +
       '<p>考试题型、分值、时长以当地考试机构通知为准；电工作业具有危险性，实际操作须遵守安全规程并在具备资质与监护的条件下进行。</p>' +
-      '<p class="footer-meta">纯静态 · 零依赖 · 学习记录仅保存在本机浏览器（localStorage）</p></div>';
+      syncEntryHTML() +
+      '<p class="footer-meta">纯静态 · 零依赖 · 学习记录默认仅保存在本机浏览器（localStorage）；多设备同步为可选功能，仅同步学习进度，不收集个人信息</p></div>';
   }
 
   /* ============================================================
@@ -602,8 +650,23 @@
     return overlay;
   }
   function closeModal() {
+    var wasSyncOpen = !!(syncUi && syncUi.open);
+    var opener = wasSyncOpen && syncUi.opener ? syncUi.opener : null;
     if (modalEl && modalEl.parentNode) modalEl.parentNode.removeChild(modalEl);
     modalEl = null;
+    /* 同步弹窗与通用确认弹窗共用 modalEl；关闭时复位同步弹窗内部状态 */
+    if (syncUi) {
+      syncUi.open = false;
+      syncUi.confirm = null;
+      syncUi.pendingKey = '';
+      syncUi.error = '';
+      syncUi.view = 'main';
+      syncUi.opener = null;
+    }
+    /* 键盘/点击关闭后把焦点还给「多设备同步」入口，避免焦点丢失到 body */
+    if (opener && document.body && typeof document.body.contains === 'function' && document.body.contains(opener)) {
+      try { opener.focus({ preventScroll: true }); } catch (e) { try { opener.focus(); } catch (e2) { /* ignore */ } }
+    }
   }
   function modalKeydown(e) {
     if (!modalEl) return;
@@ -1726,6 +1789,70 @@
       case 'toggle-nav': toggleDrawer(); break;
       case 'close-nav': closeDrawer(); break;
       case 'theme': themeNext(); break;
+      case 'sync-open': openSyncModal(); break;
+      case 'sync-x': closeModal(); break;
+      case 'sync-generate': requestGenerateSync(); break;
+      case 'sync-enable': enableExistingSync(); break;
+      case 'sync-copy': copySyncKey(); break;
+      case 'sync-now':
+        if (!syncCfg.enabled || syncState.busy) break;
+        syncClearRetry();
+        syncState.retryCount = 0;
+        startSyncOperation('full', { manual: true });
+        break;
+      case 'sync-close':
+        if (!syncCfg.enabled) break;
+        syncUi.confirm = { kind: 'close' };
+        syncUi.error = '';
+        renderSyncModal({ focusSelector: '[data-action="sync-confirm-cancel"]' });
+        break;
+      case 'sync-confirm-cancel': {
+        var cancelKind = syncUi.confirm ? syncUi.confirm.kind : '';
+        syncUi.confirm = null;
+        syncUi.pendingKey = '';
+        if (cancelKind === 'close') renderSyncModal({ focusSelector: '[data-action="sync-close"]' });
+        else if (cancelKind === 'switch') renderSyncModal({ focusSelector: '[data-action="sync-bind"]' });
+        else if (cancelKind === 'newkey') renderSyncModal({ focusSelector: '[data-action="sync-generate"]' });
+        else renderSyncModal();
+        break;
+      }
+      case 'sync-confirm-ok': {
+        var okKind = syncUi.confirm ? syncUi.confirm.kind : '';
+        if (okKind === 'close') {
+          disableSync();
+          renderSyncModal({ focusSelector: '[data-action="sync-enable"], [data-action="sync-generate"]' });
+        } else if (okKind === 'switch') {
+          var nextKey = syncUi.confirm ? syncUi.confirm.key : '';
+          syncUi.confirm = null;
+          syncUi.pendingKey = '';
+          bindSyncKey(nextKey);
+        } else if (okKind === 'newkey') {
+          syncUi.confirm = null;
+          syncUi.pendingKey = '';
+          generateAndEnableSync();
+        }
+        break;
+      }
+      case 'sync-enter-input':
+        if (syncState.busy) break;
+        syncUi.view = 'input';
+        syncUi.confirm = null;
+        syncUi.error = '';
+        syncUi.inputKey = '';
+        renderSyncModal({ focusSelector: '[data-sync-input]' });
+        break;
+      case 'sync-input-back':
+        if (syncState.bindBusy) break;
+        syncUi.view = 'main';
+        syncUi.confirm = null;
+        syncUi.pendingKey = '';
+        syncUi.error = '';
+        syncUi.inputKey = '';
+        renderSyncModal({ focusSelector: '[data-action="sync-enter-input"]' });
+        break;
+      case 'sync-bind':
+        requestBindSync();
+        break;
       case 'go-top':
         try { window.scrollTo({ top: 0, behavior: prefersReduced() ? 'auto' : 'smooth' }); } catch (err) { window.scrollTo(0, 0); }
         break;
@@ -1850,7 +1977,15 @@
       }
       if (document.body.classList.contains('exam-sheet-open')) { document.body.classList.remove('exam-sheet-open'); return; }
     }
-    if (modalEl) { modalKeydown(e); return; }
+    if (modalEl) {
+      if (e.key === 'Enter' && e.target && e.target.matches && e.target.matches('[data-sync-input]')) {
+        e.preventDefault();
+        if (syncUi.view === 'input' && !syncUi.confirm && !syncState.bindBusy) requestBindSync();
+        return;
+      }
+      modalKeydown(e);
+      return;
+    }
     var tag = document.activeElement && document.activeElement.tagName;
     if (currentRoute.name === 'exam' && exam.phase === 'running' && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
       if (e.key === 'ArrowRight') { e.preventDefault(); examMove(1); }
@@ -1893,6 +2028,1171 @@
   }
 
   /* ============================================================
+   * 多设备同步引擎（SPEC §14）—— 离线优先，绝不阻塞本地学习
+   *  - localStorage dg.v1 是唯一真相源；同步只做合并
+   *  - 同步数据仅 {v:1, completed, wrong, history, lastChapter}，不含 theme/个人信息
+   *  - 所有异步失败都在内部消化：不抛未捕获异常、不 console.error、不阻塞 UI
+   * ============================================================ */
+  function isValidSyncKey(key) {
+    return typeof key === 'string' && /^[A-Z2-7]{10}$/.test(key);
+  }
+
+  /* 10 位 base32（A–Z2–7）；使用 crypto.getRandomValues（256 % 32 = 0，无模偏差） */
+  function generateKey() {
+    var out = '';
+    var i;
+    var cryptoObj = window.crypto || window.msCrypto;
+    if (cryptoObj && typeof cryptoObj.getRandomValues === 'function' && typeof Uint8Array === 'function') {
+      try {
+        var bytes = new Uint8Array(SYNC_KEY_LEN);
+        cryptoObj.getRandomValues(bytes);
+        for (i = 0; i < SYNC_KEY_LEN; i++) out += SYNC_KEY_CHARS.charAt(bytes[i] % SYNC_KEY_CHARS.length);
+        return out;
+      } catch (e) { out = ''; }
+    }
+    for (i = 0; i < SYNC_KEY_LEN; i++) out += SYNC_KEY_CHARS.charAt(Math.floor(Math.random() * SYNC_KEY_CHARS.length));
+    return out;
+  }
+
+  function syncEmptyPayload() {
+    return { v: 1, completed: {}, wrong: {}, history: [], lastChapter: '' };
+  }
+  function payloadString(p) { return JSON.stringify(p); }
+  function payloadsEqual(a, b) { return payloadString(a) === payloadString(b); }
+
+  /* 单条考试历史记录的纯拷贝/规范化（不修改入参，用于合并纯函数）。 */
+  function syncHistoryCopy(rec) {
+    if (!isStoreObject(rec)) return null;
+    var at = toStoreNumber(rec.at);
+    var score = toStoreNumber(rec.score);
+    if (at === null || score === null) return null;
+    var total = toStoreNumber(rec.total);
+    var correct = toStoreNumber(rec.correct);
+    var durationSec = toStoreNumber(rec.durationSec);
+    /* 只保留考试历史 schema 字段：同步 payload / 合并结果不夹带任何其它字段 */
+    return {
+      at: at,
+      score: score,
+      correct: correct === null ? 0 : correct,
+      total: total === null ? 0 : total,
+      durationSec: durationSec === null ? 0 : durationSec,
+      pass: !!rec.pass,
+      auto: !!rec.auto,
+      wrongIds: Array.isArray(rec.wrongIds) ? rec.wrongIds.filter(function (id) { return typeof id === 'string'; }) : []
+    };
+  }
+
+  /* 同步 payload：固定 5 个字段；theme 与任何其它字段都不外发。 */
+  function buildPayload(src) {
+    src = isStoreObject(src) ? src : (store || DEFAULT_STORE);
+    var out = syncEmptyPayload();
+    out.completed = sanitizeCompleted(src.completed);
+    out.wrong = sanitizeWrong(src.wrong);
+    var hist = Array.isArray(src.history) ? src.history : [];
+    var list = [];
+    for (var i = 0; i < hist.length; i++) {
+      var rec = syncHistoryCopy(hist[i]);
+      if (rec) list.push(rec);
+    }
+    list.sort(function (a, b) { return b.at - a.at; });
+    out.history = list.slice(0, 10);
+    out.lastChapter = typeof src.lastChapter === 'string' ? src.lastChapter : '';
+    return out;
+  }
+
+  /* 合并纯函数（SPEC §14.3）：不修改入参；返回值仅含 4 个同步字段，theme 不参与。
+     - completed：并集，同一章保留较早完成时间戳
+     - wrong：按 qid 合并，n=max、at=max
+     - history：按 (at, score, total) 去重，按 at 降序保留最近 10 条（同键保留本机记录）
+     - lastChapter：本机非空取本机，否则取远端 */
+  function mergeStores(local, remote) {
+    local = isStoreObject(local) ? local : {};
+    remote = isStoreObject(remote) ? remote : {};
+    var lc = sanitizeCompleted(local.completed);
+    var rc = sanitizeCompleted(remote.completed);
+    var completed = {};
+    var k;
+    for (k in lc) {
+      if (Object.prototype.hasOwnProperty.call(lc, k) && syncSafeKey(k)) completed[k] = lc[k];
+    }
+    for (k in rc) {
+      if (!Object.prototype.hasOwnProperty.call(rc, k) || !syncSafeKey(k)) continue;
+      if (typeof completed[k] === 'number') completed[k] = Math.min(completed[k], rc[k]);
+      else completed[k] = rc[k];
+    }
+
+    var lw = sanitizeWrong(local.wrong);
+    var rw = sanitizeWrong(remote.wrong);
+    var wrong = {};
+    for (k in lw) {
+      if (Object.prototype.hasOwnProperty.call(lw, k) && syncSafeKey(k)) wrong[k] = { n: lw[k].n, at: lw[k].at };
+    }
+    for (k in rw) {
+      if (!Object.prototype.hasOwnProperty.call(rw, k) || !syncSafeKey(k)) continue;
+      if (!wrong[k]) wrong[k] = { n: rw[k].n, at: rw[k].at };
+      else wrong[k] = { n: Math.max(wrong[k].n, rw[k].n), at: Math.max(wrong[k].at, rw[k].at) };
+    }
+
+    var seen = {};
+    var history = [];
+    function addHistoryList(list) {
+      if (!Array.isArray(list)) return;
+      for (var i = 0; i < list.length; i++) {
+        var rec = syncHistoryCopy(list[i]);
+        if (!rec) continue;
+        var sig = rec.at + '|' + rec.score + '|' + rec.total;
+        if (seen[sig]) continue;
+        seen[sig] = true;
+        history.push(rec);
+      }
+    }
+    addHistoryList(local.history);
+    addHistoryList(remote.history);
+    history.sort(function (a, b) { return b.at - a.at; });
+    if (history.length > 10) history = history.slice(0, 10);
+
+    var lastChapter = '';
+    if (typeof local.lastChapter === 'string' && local.lastChapter) lastChapter = local.lastChapter;
+    else if (typeof remote.lastChapter === 'string') lastChapter = remote.lastChapter;
+
+    return { completed: completed, wrong: wrong, history: history, lastChapter: lastChapter };
+  }
+
+  /* ---------- 远端响应校验（非法响应一律按失败处理） ---------- */
+  function syncValidateRemoteData(data) {
+    if (data === null) return { ok: true, data: null };
+    if (!isStoreObject(data)) return { ok: false, data: null };
+    if (data.v !== undefined && data.v !== 1) return { ok: false, data: null };
+    var out = { completed: {}, wrong: {}, history: [], lastChapter: '' };
+    var k;
+    if (data.completed !== undefined) {
+      if (!isStoreObject(data.completed)) return { ok: false, data: null };
+      for (k in data.completed) {
+        if (!Object.prototype.hasOwnProperty.call(data.completed, k)) continue;
+        if (!syncSafeKey(k)) return { ok: false, data: null };
+        var c = data.completed[k];
+        if (typeof c !== 'number' || !isFinite(c) || c <= 0) return { ok: false, data: null };
+        out.completed[k] = c;
+      }
+    }
+    if (data.wrong !== undefined) {
+      if (!isStoreObject(data.wrong)) return { ok: false, data: null };
+      for (k in data.wrong) {
+        if (!Object.prototype.hasOwnProperty.call(data.wrong, k)) continue;
+        if (!syncSafeKey(k)) return { ok: false, data: null };
+        var w = data.wrong[k];
+        if (!isStoreObject(w)) return { ok: false, data: null };
+        if (typeof w.n !== 'number' || !isFinite(w.n)) return { ok: false, data: null };
+        if (typeof w.at !== 'number' || !isFinite(w.at)) return { ok: false, data: null };
+        out.wrong[k] = { n: Math.max(1, Math.floor(w.n)), at: Math.max(0, w.at) };
+      }
+    }
+    if (data.history !== undefined) {
+      if (!Array.isArray(data.history)) return { ok: false, data: null };
+      for (var i = 0; i < data.history.length; i++) {
+        var h = data.history[i];
+        if (!isStoreObject(h)) return { ok: false, data: null };
+        if (typeof h.at !== 'number' || !isFinite(h.at)) return { ok: false, data: null };
+        if (typeof h.score !== 'number' || !isFinite(h.score)) return { ok: false, data: null };
+        if (h.total !== undefined && (typeof h.total !== 'number' || !isFinite(h.total))) return { ok: false, data: null };
+        var copy = syncHistoryCopy(h);
+        if (!copy) return { ok: false, data: null };
+        out.history.push(copy);
+      }
+    }
+    if (data.lastChapter !== undefined) {
+      if (typeof data.lastChapter !== 'string') return { ok: false, data: null };
+      out.lastChapter = data.lastChapter;
+    }
+    return { ok: true, data: out };
+  }
+  function syncIsNonNegInt(v) {
+    return typeof v === 'number' && isFinite(v) && v >= 0 && Math.floor(v) === v;
+  }
+  function validatePullResponse(body) {
+    if (!isStoreObject(body) || body.ok !== true) return null;
+    if (!syncIsNonNegInt(body.rev)) return null;
+    if (typeof body.updatedAt !== 'number' || !isFinite(body.updatedAt)) return null;
+    if (!Object.prototype.hasOwnProperty.call(body, 'data')) return null;
+    var parsed = syncValidateRemoteData(body.data);
+    if (!parsed.ok) return null;
+    return { rev: body.rev, data: parsed.data, updatedAt: body.updatedAt };
+  }
+  function validatePushOkResponse(body) {
+    if (!isStoreObject(body) || body.ok !== true) return null;
+    if (!syncIsNonNegInt(body.rev)) return null;
+    return { rev: body.rev };
+  }
+  function validateConflictResponse(body) {
+    if (!isStoreObject(body) || body.ok !== false || body.conflict !== true) return null;
+    if (!syncIsNonNegInt(body.rev)) return null;
+    if (!Object.prototype.hasOwnProperty.call(body, 'data')) return null;
+    var parsed = syncValidateRemoteData(body.data);
+    if (!parsed.ok) return null;
+    return { rev: body.rev, data: parsed.data };
+  }
+
+  /* ---------- 持久化 dg.sync（仅 key/rev/lastSyncAt/enabled 四字段） ---------- */
+  function loadSyncConfig() {
+    var data = null;
+    try {
+      var raw = window.localStorage ? window.localStorage.getItem(SYNC_STORE_KEY) : null;
+      if (raw) data = JSON.parse(raw);
+    } catch (e) { data = null; }
+    syncCfg.key = '';
+    syncCfg.rev = 0;
+    syncCfg.lastSyncAt = 0;
+    syncCfg.enabled = false;
+    if (isStoreObject(data)) {
+      var key = typeof data.key === 'string' ? data.key.toUpperCase() : '';
+      if (isValidSyncKey(key)) syncCfg.key = key;
+      if (syncIsNonNegInt(data.rev)) syncCfg.rev = data.rev;
+      if (typeof data.lastSyncAt === 'number' && isFinite(data.lastSyncAt) && data.lastSyncAt > 0) syncCfg.lastSyncAt = data.lastSyncAt;
+      syncCfg.enabled = data.enabled === true && !!syncCfg.key;
+    }
+    syncState.status = syncCfg.enabled ? 'idle' : 'off';
+    /* 载入时把本机持久化数据视为「上次已知同步基线」：若首次拉取失败且本机无新变更，
+       不在 pagehide 时盲推（避免在未读到远端最新 rev 时误覆盖服务端数据）。 */
+    syncState.lastSyncedPayload = syncCfg.enabled ? payloadString(buildPayload(store)) : '';
+  }
+  function persistSyncConfig() {
+    try {
+      if (window.localStorage) {
+        window.localStorage.setItem(SYNC_STORE_KEY, JSON.stringify({
+          key: syncCfg.key,
+          rev: syncCfg.rev,
+          lastSyncAt: syncCfg.lastSyncAt,
+          enabled: !!syncCfg.enabled
+        }));
+      }
+    } catch (e) { /* 隐私模式等场景静默降级 */ }
+  }
+
+  /* ---------- 请求层：fetch + AbortController 10s 超时 + 响应校验 ---------- */
+  function syncFetchJson(url, fetchOpts, timeoutMs) {
+    if (typeof window.fetch !== 'function') return Promise.resolve({ kind: 'network' });
+    var ctrl = null;
+    var signal;
+    if (typeof window.AbortController === 'function') {
+      try { ctrl = new window.AbortController(); signal = ctrl.signal; syncState.abort = ctrl; } catch (e) { ctrl = null; signal = undefined; }
+    }
+    var timer = 0;
+    var timedOut = false;
+    var finish = function () {
+      if (timer) { window.clearTimeout(timer); timer = 0; }
+      if (ctrl && syncState.abort === ctrl) syncState.abort = null;
+    };
+    var reqOpts = {};
+    for (var k in fetchOpts) {
+      if (Object.prototype.hasOwnProperty.call(fetchOpts, k)) reqOpts[k] = fetchOpts[k];
+    }
+    if (signal) reqOpts.signal = signal;
+    var req;
+    try {
+      req = window.fetch(url, reqOpts);
+    } catch (e) {
+      finish();
+      return Promise.resolve({ kind: 'network' });
+    }
+    return new Promise(function (resolve) {
+      var settled = false;
+      function done(v) {
+        if (settled) return;
+        settled = true;
+        finish();
+        resolve(v);
+      }
+      timer = window.setTimeout(function () {
+        timedOut = true;
+        if (ctrl) { try { ctrl.abort(); } catch (e) { /* ignore */ } }
+        done({ kind: 'network', timeout: true });
+      }, timeoutMs || SYNC_TIMEOUT_MS);
+      Promise.resolve(req).then(function (res) {
+        if (!res) { done({ kind: 'network' }); return; }
+        var status = typeof res.status === 'number' ? res.status : 0;
+        var read;
+        if (typeof res.text === 'function') {
+          read = res.text().then(function (t) {
+            try { return JSON.parse(t); } catch (e) { return null; }
+          }, function () { return null; });
+        } else if (typeof res.json === 'function') {
+          read = res.json().catch(function () { return null; });
+        } else {
+          read = Promise.resolve(null);
+        }
+        read.then(function (body) {
+          done({ kind: 'response', status: status, body: body });
+        }, function () { done({ kind: 'network' }); });
+      }, function (err) {
+        done({ kind: 'network', timeout: timedOut || !!(err && err.name === 'AbortError') });
+      });
+    });
+  }
+
+  function syncApiPull(key) {
+    var url = SYNC_ENDPOINT + '/api/pull?key=' + encodeURIComponent(key);
+    return syncFetchJson(url, {
+      method: 'GET',
+      headers: { 'Accept': 'application/json' },
+      cache: 'no-store',
+      credentials: 'omit'
+    }).then(function (r) {
+      if (r.kind !== 'response') return { kind: 'network', timeout: !!r.timeout };
+      if (r.status === 429) return { kind: 'rate' };
+      if (r.status !== 200) return { kind: 'http', status: r.status };
+      var parsed = validatePullResponse(r.body);
+      if (!parsed) return { kind: 'invalid' };
+      return { kind: 'ok', rev: parsed.rev, data: parsed.data, updatedAt: parsed.updatedAt };
+    }, function () { return { kind: 'network' }; });
+  }
+
+  function syncApiPush(key, baseRev, data, opts) {
+    var url = SYNC_ENDPOINT + '/api/push';
+    var body = JSON.stringify({ key: key, baseRev: baseRev, data: data });
+    var fetchOpts = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: body,
+      cache: 'no-store',
+      credentials: 'omit'
+    };
+    if (opts && opts.keepalive) fetchOpts.keepalive = true;
+    return syncFetchJson(url, fetchOpts).then(function (r) {
+      if (r.kind !== 'response') return { kind: 'network', timeout: !!r.timeout };
+      if (r.status === 429) return { kind: 'rate' };
+      if (r.status === 409) {
+        var conflict = validateConflictResponse(r.body);
+        if (!conflict) return { kind: 'invalid' };
+        return { kind: 'conflict', rev: conflict.rev, data: conflict.data };
+      }
+      if (r.status !== 200) return { kind: 'http', status: r.status };
+      var ok = validatePushOkResponse(r.body);
+      if (!ok) return { kind: 'invalid' };
+      return { kind: 'ok', rev: ok.rev };
+    }, function () { return { kind: 'network' }; });
+  }
+
+  /* ---------- 状态/UI 辅助（UI 细节见下方弹窗部分） ---------- */
+  function syncActiveWithKey(epoch, key) {
+    return epoch === syncState.epoch && syncCfg.enabled && isValidSyncKey(syncCfg.key) && syncCfg.key === key;
+  }
+  function syncStatusInfo() {
+    var enabled = syncCfg.enabled && isValidSyncKey(syncCfg.key);
+    if (!enabled) return { dot: 'off', entry: '未开启', status: '未开启同步' };
+    if (syncState.status === 'syncing') return { dot: 'on', entry: '同步中', status: '同步中…' };
+    if (syncState.status === 'offline') {
+      var secs = Math.max(1, Math.round((syncState.retryDelay || SYNC_BACKOFF_MS[0]) / 1000));
+      return { dot: 'offline', entry: '离线', status: '离线，重试中（约 ' + secs + ' 秒后自动重试）' };
+    }
+    if (syncState.status === 'retry') {
+      var s2 = Math.max(1, Math.round((syncState.retryDelay || SYNC_BACKOFF_MS[0]) / 1000));
+      var why = syncState.lastError === 'conflict' ? '同步冲突' : '同步受限';
+      return { dot: 'offline', entry: '离线', status: why + '，稍后自动重试（约 ' + s2 + ' 秒后）' };
+    }
+    if (syncCfg.lastSyncAt) return { dot: 'on', entry: '已开启', status: '上次同步：' + fmtDate(syncCfg.lastSyncAt) };
+    return { dot: 'on', entry: '已开启', status: '尚未同步' };
+  }
+  function syncEntryHTML() {
+    var info = syncStatusInfo();
+    return '<div class="sync-entry-row">' +
+      '<button class="sync-entry" type="button" data-action="sync-open" aria-haspopup="dialog">' +
+      '<span class="sync-dot sync-dot-' + info.dot + '" aria-hidden="true"></span>' +
+      '<span class="sync-entry-label">多设备同步</span>' +
+      '<span class="sync-entry-state" data-sync-entry-state>' + esc(info.entry) + '</span>' +
+      '</button>' +
+      '<span class="sync-entry-note">可选功能 · 同步码即凭证 · 可随时关闭</span>' +
+      '</div>';
+  }
+  function updateSyncEntry() {
+    if (!document || typeof document.querySelectorAll !== 'function') return;
+    var info = syncStatusInfo();
+    var btns = document.querySelectorAll('[data-action="sync-open"]');
+    for (var i = 0; i < btns.length; i++) {
+      var dot = btns[i].querySelector('.sync-dot');
+      if (dot) dot.className = 'sync-dot sync-dot-' + info.dot;
+      var st = btns[i].querySelector('[data-sync-entry-state]');
+      if (st) st.textContent = info.entry;
+    }
+  }
+  function updateSyncUI() {
+    updateSyncEntry();
+    if (syncUi.open && modalEl) renderSyncModal();
+  }
+
+  /* 远端合并进本地后刷新页面；考试进行中只刷新侧栏/页脚，避免打断作答。 */
+  function refreshAfterSyncApply() {
+    if (!hasRendered) return;
+    if (currentRoute.name === 'exam' && exam.phase === 'running') {
+      var sidebar = document.getElementById('sidebar');
+      if (sidebar) sidebar.innerHTML = sidebarHTML(currentRoute.chapterId || '');
+      var footer = document.getElementById('footer');
+      if (footer) footer.innerHTML = footerHTML();
+      updateSyncEntry();
+      return;
+    }
+    renderApp({ scroll: 'none', focus: false });
+  }
+
+  function applyMergedStore(merged) {
+    store.completed = sanitizeCompleted(merged.completed);
+    store.wrong = sanitizeWrong(merged.wrong);
+    var hist = Array.isArray(merged.history) ? merged.history : [];
+    var out = [];
+    for (var i = 0; i < hist.length && out.length < 10; i++) {
+      var rec = syncHistoryCopy(hist[i]);
+      if (rec) out.push(rec);
+    }
+    store.history = out;
+    store.lastChapter = typeof merged.lastChapter === 'string' ? merged.lastChapter : '';
+    /* theme 不参与同步：保持本机值不变 */
+  }
+  function saveStoreInternal() {
+    syncSuppressSave++;
+    try { saveStore(); } catch (e) { /* 本地存储不可用时静默降级 */ } finally { syncSuppressSave--; }
+  }
+
+  function syncClearDebounce() {
+    if (syncState.debounceTimer) { window.clearTimeout(syncState.debounceTimer); syncState.debounceTimer = 0; }
+  }
+  function syncClearRetry() {
+    if (syncState.retryTimer) { window.clearTimeout(syncState.retryTimer); syncState.retryTimer = 0; }
+    syncState.retryAt = 0;
+  }
+
+  /* 本地变更后 2.5s 防抖推送（由 saveStore 统一调度）。 */
+  function scheduleSyncPush() {
+    if (!syncCfg.enabled || !isValidSyncKey(syncCfg.key)) return;
+    /* 仅 theme 变更时 payload 与已同步内容一致：theme 不同步，不产生请求 */
+    var current = payloadString(buildPayload(store));
+    if (syncState.lastSyncedPayload && current === syncState.lastSyncedPayload) return;
+    syncState.dirty = true;
+    syncClearDebounce();
+    syncState.debounceTimer = window.setTimeout(function () {
+      syncState.debounceTimer = 0;
+      if (!syncCfg.enabled || !isValidSyncKey(syncCfg.key)) return;
+      if (syncState.busy) {
+        if (syncState.queued !== 'full') syncState.queued = 'push';
+        return;
+      }
+      startSyncOperation('push', { auto: true });
+    }, SYNC_DEBOUNCE_MS);
+  }
+
+  /* 重试退避：15s / 30s / 60s / 300s 封顶；成功后归零。 */
+  function syncScheduleRetry() {
+    syncClearRetry();
+    var idx = Math.min(syncState.retryCount, SYNC_BACKOFF_MS.length - 1);
+    var delay = SYNC_BACKOFF_MS[idx];
+    syncState.retryCount++;
+    syncState.retryDelay = delay;
+    syncState.retryAt = Date.now() + delay;
+    syncState.retryTimer = window.setTimeout(function () {
+      syncState.retryTimer = 0;
+      syncState.retryAt = 0;
+      if (!syncCfg.enabled || !isValidSyncKey(syncCfg.key)) return;
+      if (syncState.busy) { syncState.queued = 'full'; return; }
+      startSyncOperation('full', { auto: true });
+    }, delay);
+  }
+
+  function syncWarnOnce() {
+    if (syncState.warned) return;
+    syncState.warned = true;
+    try { console.warn('[sync] 同步暂时不可用，已降级为本地模式，稍后自动重试'); } catch (e) { /* ignore */ }
+  }
+
+  function handleSyncFailure(result, epoch, opts) {
+    if (epoch !== syncState.epoch) return;
+    if (!syncCfg.enabled) return;
+    var kind = result && result.kind ? result.kind : 'network';
+    var status = 'offline';
+    if (kind === 'conflict-failed') { status = 'retry'; syncState.lastError = 'conflict'; }
+    else if (kind === 'rate') { status = 'retry'; syncState.lastError = 'rate'; }
+    else if (kind === 'http') {
+      if (result.status >= 500 || result.status === 0) { status = 'offline'; syncState.lastError = ''; }
+      else { status = 'retry'; syncState.lastError = ''; }
+    } else { status = 'offline'; syncState.lastError = ''; }
+    syncState.status = status;
+    /* 只有本机相对「上次确认的同步基线」确有变更（或已有排队的推送）才标记 dirty，
+       避免首次拉取失败/限流时在 pagehide 盲推本机旧数据。 */
+    var curStr = payloadString(buildPayload(store));
+    syncState.dirty = (curStr !== syncState.lastSyncedPayload) || !!syncState.queued;
+    syncScheduleRetry();
+    syncWarnOnce();
+    if (opts && opts.manual) showToast(kind === 'conflict-failed' ? '同步冲突，稍后自动重试' : '同步失败，稍后自动重试', 'warn');
+    updateSyncUI();
+  }
+
+  function onSyncSuccess(epoch, rev, opts, pushed, syncedPayloadStr, versionAtStart) {
+    if (epoch !== syncState.epoch) return;
+    syncCfg.rev = rev;
+    syncCfg.lastSyncAt = Date.now();
+    syncState.retryCount = 0;
+    syncState.retryDelay = 0;
+    syncState.lastError = '';
+    syncState.status = 'idle';
+    syncState.warned = false;
+    if (typeof syncedPayloadStr === 'string') syncState.lastSyncedPayload = syncedPayloadStr;
+    var unchanged = (typeof versionAtStart !== 'number') || syncState.localVersion === versionAtStart;
+    syncState.dirty = !unchanged || !!syncState.queued;
+    if (!syncState.dirty) syncClearDebounce();
+    else if (!syncState.queued && !syncState.debounceTimer) scheduleSyncPush();
+    persistSyncConfig();
+    updateSyncUI();
+    if (opts && opts.manual) showToast(pushed ? '同步完成，进度已更新' : '同步完成，已是最新', 'ok');
+  }
+
+  /* 409 冲突：先把服务端 data 合并，再以服务端 rev 重推；最多重试 3 次。
+     - 普通推送：冲突数据立即合并进本地并刷新（不丢数据）；
+     - 绑定新码（opts.bind）：只在内存合并进 working，推送成功后才落地本地与 key；
+       若最终失败，本机数据保持原样（不会把新码的远端数据混进旧码）。 */
+  function pushLoop(epoch, key, baseRev, payload, payloadStr, attempt, opts) {
+    opts = opts || {};
+    return syncApiPush(key, baseRev, payload, { keepalive: !!opts.keepalive }).then(function (res) {
+      var alive = opts.bind ? (epoch === syncState.epoch) : syncActiveWithKey(epoch, key);
+      if (!alive) return null;
+      if (res.kind === 'ok') {
+        return { kind: 'ok', rev: res.rev, payloadStr: payloadStr, working: opts.bind ? (opts.working || payload) : null };
+      }
+      if (res.kind === 'conflict') {
+        var working;
+        if (opts.bind) {
+          working = mergeStores(opts.working || payload, res.data || {});
+        } else {
+          working = mergeStores(store, res.data || {});
+          var mergedLocal = buildPayload(working);
+          var localPayload = buildPayload(store);
+          if (!payloadsEqual(mergedLocal, localPayload)) {
+            applyMergedStore(working);
+            saveStoreInternal();
+            refreshAfterSyncApply();
+          }
+          syncCfg.rev = res.rev;
+        }
+        var nextPayload = buildPayload(working);
+        var nextStr = payloadString(nextPayload);
+        if (attempt < SYNC_CONFLICT_RETRIES) {
+          var nextOpts = opts.bind ? { bind: true, working: working } : opts;
+          return pushLoop(epoch, key, res.rev, nextPayload, nextStr, attempt + 1, nextOpts);
+        }
+        return { kind: 'conflict-failed', rev: res.rev, working: opts.bind ? working : null };
+      }
+      return res;
+    }, function () { return { kind: 'network' }; });
+  }
+
+  function runFullFlow(epoch, opts) {
+    var key = syncCfg.key;
+    if (!isValidSyncKey(key)) return Promise.resolve();
+    return syncApiPull(key).then(function (pull) {
+      if (!syncActiveWithKey(epoch, key)) return null;
+      if (pull.kind !== 'ok') {
+        handleSyncFailure(pull, epoch, opts);
+        return null;
+      }
+      var remoteData = pull.data || null;
+      var remotePayload = remoteData ? buildPayload(remoteData) : syncEmptyPayload();
+      var merged = mergeStores(store, remoteData || {});
+      var mergedPayload = buildPayload(merged);
+      var localPayload = buildPayload(store);
+      var localChanged = !payloadsEqual(mergedPayload, localPayload);
+      if (localChanged) {
+        applyMergedStore(merged);
+        saveStoreInternal();
+      }
+      syncCfg.rev = pull.rev;
+      if (localChanged) refreshAfterSyncApply();
+      var versionAtStart = syncState.localVersion;
+      var mergedStr = payloadString(mergedPayload);
+      var needPush = !payloadsEqual(mergedPayload, remotePayload);
+      if (!needPush) {
+        onSyncSuccess(epoch, pull.rev, opts, false, mergedStr, versionAtStart);
+        return null;
+      }
+      return pushLoop(epoch, key, pull.rev, mergedPayload, mergedStr, 0, opts).then(function (res) {
+        if (!res || !syncActiveWithKey(epoch, key)) return null;
+        if (res.kind === 'ok') onSyncSuccess(epoch, res.rev, opts, true, res.payloadStr, versionAtStart);
+        else handleSyncFailure(res, epoch, opts);
+        return null;
+      });
+    }, function () {
+      if (syncActiveWithKey(epoch, key)) handleSyncFailure({ kind: 'network' }, epoch, opts);
+    });
+  }
+
+  function runPushFlow(epoch, opts) {
+    var key = syncCfg.key;
+    if (!isValidSyncKey(key)) return Promise.resolve();
+    var payload = buildPayload(store);
+    var payloadStr = payloadString(payload);
+    if (syncState.lastSyncedPayload && payloadStr === syncState.lastSyncedPayload) {
+      /* 无实际可同步变更（如只切了主题）：不发请求，直接视为已同步 */
+      if (epoch === syncState.epoch) {
+        syncState.dirty = false;
+        syncState.status = 'idle';
+        syncState.lastError = '';
+        syncState.retryCount = 0;
+        syncClearDebounce();
+        updateSyncUI();
+      }
+      return Promise.resolve();
+    }
+    var versionAtStart = syncState.localVersion;
+    return pushLoop(epoch, key, syncCfg.rev, payload, payloadStr, 0, opts).then(function (res) {
+      if (!res || !syncActiveWithKey(epoch, key)) return null;
+      if (res.kind === 'ok') onSyncSuccess(epoch, res.rev, opts, true, res.payloadStr, versionAtStart);
+      else handleSyncFailure(res, epoch, opts);
+      return null;
+    }, function () {
+      if (syncActiveWithKey(epoch, key)) handleSyncFailure({ kind: 'network' }, epoch, opts);
+    });
+  }
+
+  function startSyncOperation(op, opts) {
+    opts = opts || {};
+    if (!syncCfg.enabled || !isValidSyncKey(syncCfg.key)) return;
+    if (syncState.busy) {
+      if (op === 'full') syncState.queued = 'full';
+      else if (syncState.queued !== 'full') syncState.queued = 'push';
+      return;
+    }
+    syncClearRetry();
+    syncState.busy = true;
+    syncState.queued = '';
+    syncState.status = 'syncing';
+    syncState.lastError = '';
+    var epoch = syncState.epoch;
+    updateSyncUI();
+    var job;
+    if (op === 'push') job = runPushFlow(epoch, opts);
+    else job = runFullFlow(epoch, opts);
+    Promise.resolve(job).then(function () { finishSyncOperation(epoch); }, function () { finishSyncOperation(epoch); });
+  }
+
+  function finishSyncOperation(epoch) {
+    if (epoch !== syncState.epoch) return;
+    syncState.busy = false;
+    syncState.abort = null;
+    syncState.bindBusy = false;
+    if (syncState.status === 'syncing') syncState.status = syncCfg.lastSyncAt ? 'idle' : 'offline';
+    updateSyncUI();
+    if (syncState.queued && syncCfg.enabled && isValidSyncKey(syncCfg.key)) {
+      var next = syncState.queued;
+      syncState.queued = '';
+      startSyncOperation(next === 'full' ? 'full' : 'push', { auto: true });
+    } else {
+      syncState.queued = '';
+    }
+  }
+
+  /* 「输入其它同步码」绑定：先拉取远端 → 内存合并 → 再推送 → 全部成功后才落地本地与 key。
+     失败时保留旧 key 与本机数据（不丢失、不混入新码远端数据），不切换。 */
+  function runBindFlow(epoch, key) {
+    return syncApiPull(key).then(function (pull) {
+      if (epoch !== syncState.epoch) return { kind: 'aborted' };
+      if (pull.kind !== 'ok') return { kind: 'fail', reason: pull.kind };
+      var remoteData = pull.data || null;
+      var merged = mergeStores(store, remoteData || {});
+      var mergedPayload = buildPayload(merged);
+      var mergedStr = payloadString(mergedPayload);
+      var versionAtStart = syncState.localVersion;
+      return pushLoop(epoch, key, pull.rev, mergedPayload, mergedStr, 0, { bind: true, working: merged }).then(function (res) {
+        if (epoch !== syncState.epoch) return { kind: 'aborted' };
+        if (!res || res.kind !== 'ok') return { kind: 'fail', reason: res ? res.kind : 'network' };
+        return { kind: 'ok', rev: res.rev, payloadStr: res.payloadStr, working: res.working || merged, versionAtStart: versionAtStart };
+      });
+    }, function () {
+      return { kind: 'fail', reason: 'network' };
+    });
+  }
+
+  function bindSyncKey(newKey) {
+    if (syncState.busy) {
+      syncUi.error = '正在同步，请稍候再试';
+      renderSyncModal({ focusSelector: '[data-sync-input]' });
+      return;
+    }
+    if (!isValidSyncKey(newKey)) {
+      syncUi.error = '请输入完整的 10 位同步码（仅含大写字母 A–Z 与数字 2–7）';
+      renderSyncModal({ focusSelector: '[data-sync-input]' });
+      return;
+    }
+    syncUi.confirm = null;
+    syncUi.pendingKey = newKey;
+    syncUi.error = '';
+    syncState.busy = true;
+    syncState.bindBusy = true;
+    var epoch = syncState.epoch;
+    renderSyncModal();
+    runBindFlow(epoch, newKey).then(function (res) {
+      if (epoch !== syncState.epoch) return;
+      if (res && res.kind === 'ok') {
+        /* 推送成功后才落地：合并结果写回本地（再次合并以保留绑定期间的新本地变更），再保存 key */
+        syncCfg.key = newKey;
+        syncCfg.rev = res.rev;
+        syncCfg.lastSyncAt = Date.now();
+        syncCfg.enabled = true;
+        var landed = mergeStores(store, res.working || {});
+        applyMergedStore(landed);
+        saveStoreInternal();
+        refreshAfterSyncApply();
+        syncState.status = 'idle';
+        syncState.retryCount = 0;
+        syncState.retryDelay = 0;
+        syncState.lastError = '';
+        syncState.warned = false;
+        syncState.lastSyncedPayload = res.payloadStr || payloadString(buildPayload(store));
+        var unchanged = (typeof res.versionAtStart !== 'number') || syncState.localVersion === res.versionAtStart;
+        syncState.dirty = !unchanged || !!syncState.queued;
+        if (!syncState.dirty) syncClearDebounce();
+        else if (!syncState.queued && !syncState.debounceTimer) scheduleSyncPush();
+        syncClearRetry();
+        persistSyncConfig();
+        syncUi.view = 'main';
+        syncUi.confirm = null;
+        syncUi.pendingKey = '';
+        syncUi.inputKey = '';
+        syncUi.error = '';
+        finishSyncOperation(epoch);
+        showToast('已绑定同步码并完成同步', 'ok');
+        renderSyncModal({ focusSelector: '[data-action="sync-now"]' });
+      } else {
+        syncUi.error = '绑定失败：无法连接同步服务或同步未完成，请检查网络后重试（本机数据未丢失）';
+        finishSyncOperation(epoch);
+        renderSyncModal({ focusSelector: '[data-sync-input]' });
+        showToast('绑定失败，请稍后重试', 'warn');
+      }
+    }, function () {
+      if (epoch !== syncState.epoch) return;
+      syncUi.error = '绑定失败：无法连接同步服务或同步未完成，请检查网络后重试（本机数据未丢失）';
+      finishSyncOperation(epoch);
+      renderSyncModal({ focusSelector: '[data-sync-input]' });
+    });
+  }
+
+  function generateAndEnableSync() {
+    if (syncState.busy) { showToast('正在同步，请稍候再试', 'warn'); return; }
+    var key = generateKey();
+    syncClearDebounce();
+    syncClearRetry();
+    syncCfg.key = key;
+    syncCfg.rev = 0;
+    syncCfg.lastSyncAt = 0;
+    syncCfg.enabled = true;
+    syncState.epoch++;
+    syncState.retryCount = 0;
+    syncState.retryDelay = 0;
+    syncState.dirty = false;
+    syncState.queued = '';
+    syncState.lastError = '';
+    syncState.lastSyncedPayload = '';
+    syncState.status = 'syncing';
+    syncUi.view = 'main';
+    syncUi.confirm = null;
+    syncUi.pendingKey = '';
+    syncUi.inputKey = '';
+    syncUi.error = '';
+    persistSyncConfig();
+    showToast('已生成同步码，正在同步…', 'ok');
+    startSyncOperation('full', { auto: true, initial: true });
+  }
+
+  function enableExistingSync() {
+    if (syncState.busy) { showToast('正在同步，请稍候再试', 'warn'); return; }
+    if (!isValidSyncKey(syncCfg.key)) { showToast('请先生成或输入同步码', 'warn'); return; }
+    syncClearDebounce();
+    syncClearRetry();
+    syncCfg.enabled = true;
+    syncState.epoch++;
+    syncState.retryCount = 0;
+    syncState.retryDelay = 0;
+    syncState.dirty = false;
+    syncState.queued = '';
+    syncState.lastError = '';
+    /* 重新开启：以当前本机数据为基线；拉取成功后会按远端合并，失败时不在 pagehide 盲推 */
+    syncState.lastSyncedPayload = payloadString(buildPayload(store));
+    syncState.status = 'syncing';
+    syncUi.view = 'main';
+    syncUi.confirm = null;
+    syncUi.pendingKey = '';
+    syncUi.inputKey = '';
+    syncUi.error = '';
+    persistSyncConfig();
+    startSyncOperation('full', { auto: true, initial: true });
+  }
+
+  function disableSync() {
+    syncCfg.enabled = false;
+    syncState.epoch++;
+    syncClearDebounce();
+    syncClearRetry();
+    if (syncState.abort) { try { syncState.abort.abort(); } catch (e) { /* ignore */ } syncState.abort = null; }
+    syncState.busy = false;
+    syncState.bindBusy = false;
+    syncState.queued = '';
+    syncState.dirty = false;
+    syncState.retryCount = 0;
+    syncState.retryDelay = 0;
+    syncState.retryAt = 0;
+    syncState.lastError = '';
+    syncState.warned = false;
+    syncState.lastSyncedPayload = '';
+    syncState.status = 'off';
+    syncUi.view = 'main';
+    syncUi.confirm = null;
+    syncUi.pendingKey = '';
+    syncUi.inputKey = '';
+    syncUi.error = '';
+    persistSyncConfig();
+    updateSyncUI();
+    showToast('已关闭同步，本机学习数据保留', 'ok');
+  }
+
+  /* pagehide / visibilitychange(hidden) 尽力冲刷：keepalive 推送尚未送达的本地变更。 */
+  function flushSync(reason) {
+    if (!syncCfg.enabled || !isValidSyncKey(syncCfg.key)) return;
+    if (!syncState.dirty && !syncState.debounceTimer && !syncState.queued) return;
+    syncClearDebounce();
+    if (syncState.busy) {
+      if (reason !== 'pagehide' && syncState.queued !== 'full') syncState.queued = 'push';
+      return;
+    }
+    var payload = buildPayload(store);
+    var payloadStr = payloadString(payload);
+    if (syncState.lastSyncedPayload && payloadStr === syncState.lastSyncedPayload) {
+      syncState.dirty = false;
+      return;
+    }
+    var epoch = syncState.epoch;
+    var key = syncCfg.key;
+    var versionAtStart = syncState.localVersion;
+    syncState.busy = true;
+    syncState.queued = '';
+    syncState.status = 'syncing';
+    updateSyncUI();
+    pushLoop(epoch, key, syncCfg.rev, payload, payloadStr, 0, { keepalive: true }).then(function (res) {
+      if (epoch !== syncState.epoch || !syncCfg.enabled) return;
+      if (res && res.kind === 'ok') {
+        syncCfg.rev = res.rev;
+        syncCfg.lastSyncAt = Date.now();
+        syncState.lastSyncedPayload = res.payloadStr || payloadStr;
+        var unchanged = syncState.localVersion === versionAtStart;
+        syncState.dirty = !unchanged || !!syncState.queued;
+        if (!syncState.dirty) syncClearDebounce();
+        syncState.retryCount = 0;
+        syncState.retryDelay = 0;
+        syncState.lastError = '';
+        syncState.warned = false;
+        syncState.status = 'idle';
+        persistSyncConfig();
+        updateSyncUI();
+      } else {
+        syncState.dirty = true;
+        if (res && res.kind === 'conflict-failed') { syncState.status = 'retry'; syncState.lastError = 'conflict'; }
+        else if (res && res.kind === 'rate') { syncState.status = 'retry'; syncState.lastError = 'rate'; }
+        else { syncState.status = 'offline'; syncState.lastError = ''; }
+        /* 失败则保留 dirty 并排退避重试（若页面真正卸载，定时器随页面销毁；若进入 bfcache 恢复后仍会自动重试） */
+        syncScheduleRetry();
+        syncWarnOnce();
+        updateSyncUI();
+      }
+      return null;
+    }, function () { return null; }).then(function () { finishSyncOperation(epoch); });
+  }
+
+  function onSyncOnline() {
+    if (!syncCfg.enabled || !isValidSyncKey(syncCfg.key)) return;
+    syncClearRetry();
+    syncState.retryCount = 0;
+    if (syncState.busy) { syncState.queued = 'full'; return; }
+    startSyncOperation('full', { auto: true });
+  }
+  function onSyncPageHide() {
+    flushSync('pagehide');
+  }
+  function onSyncVisibility() {
+    if (document.visibilityState === 'hidden' || document.hidden) {
+      flushSync('hidden');
+      return;
+    }
+    /* 回到页面且此前处于离线/待重试：立刻补同步一次（不等待退避计时） */
+    if (!syncCfg.enabled || !isValidSyncKey(syncCfg.key)) return;
+    if (!syncState.busy && (syncState.status === 'offline' || syncState.status === 'retry' || syncState.dirty)) {
+      syncClearRetry();
+      syncState.retryCount = 0;
+      startSyncOperation('full', { auto: true });
+    }
+  }
+  function onSyncInput(e) {
+    var el = e && e.target;
+    if (!el || !el.matches || !el.matches('[data-sync-input]')) return;
+    var raw = String(el.value || '').toUpperCase().replace(/[^A-Z2-7]/g, '').slice(0, SYNC_KEY_LEN);
+    if (el.value !== raw) el.value = raw;
+    syncUi.inputKey = raw;
+    if (syncUi.error) {
+      syncUi.error = '';
+      el.setAttribute('aria-invalid', 'false');
+      var errEl = modalEl ? modalEl.querySelector('.sync-error') : null;
+      if (errEl && errEl.parentNode) errEl.parentNode.removeChild(errEl);
+    }
+  }
+  function initSync() {
+    if (syncState.inited) return;
+    syncState.inited = true;
+    loadSyncConfig();
+    document.addEventListener('input', onSyncInput);
+    window.addEventListener('online', onSyncOnline);
+    window.addEventListener('pagehide', onSyncPageHide);
+    document.addEventListener('visibilitychange', onSyncVisibility);
+  }
+  function startInitialSync() {
+    if (syncCfg.enabled && isValidSyncKey(syncCfg.key)) startSyncOperation('full', { auto: true, initial: true });
+  }
+
+  /* ============================================================
+   * 多设备同步 UI：页脚入口 + 弹窗（复用现有 modal/toast/按钮体系）
+   * ============================================================ */
+  function syncConfirmBlock(kind) {
+    if (!syncUi.confirm || syncUi.confirm.kind !== kind) return '';
+    if (kind === 'close') {
+      return '<div class="sync-confirm" role="alertdialog" aria-label="确认关闭同步">' +
+        '<p><b>确认关闭同步？</b>关闭后本机学习数据保留，不再向同步服务上传；服务端已同步的副本保留（180 天后过期）。重新开启可使用原同步码或生成新同步码。</p>' +
+        '<div class="sync-actions">' +
+        '<button class="btn btn-ghost sync-btn" type="button" data-action="sync-confirm-cancel">取消</button>' +
+        '<button class="btn btn-danger-ghost sync-btn sync-danger" type="button" data-action="sync-confirm-ok">确认关闭</button>' +
+        '</div></div>';
+    }
+    if (kind === 'switch') {
+      return '<div class="sync-confirm" role="alertdialog" aria-label="确认切换同步码">' +
+        '<p><b>确认切换同步码？</b>绑定 <code class="sync-inline-code">' + esc(syncUi.confirm.key || '') + '</code> 后，本机进度将与新同步码对应的云端进度合并；旧同步码 <code class="sync-inline-code">' + esc(syncCfg.key || '') + '</code> 的云端副本保留不变。</p>' +
+        '<div class="sync-actions">' +
+        '<button class="btn btn-ghost sync-btn" type="button" data-action="sync-confirm-cancel">取消</button>' +
+        '<button class="btn btn-primary sync-btn" type="button" data-action="sync-confirm-ok">确认绑定</button>' +
+        '</div></div>';
+    }
+    if (kind === 'newkey') {
+      return '<div class="sync-confirm" role="alertdialog" aria-label="确认生成新同步码">' +
+        '<p><b>确认生成新同步码？</b>本机将改用新的同步码并上传当前进度；旧同步码 <code class="sync-inline-code">' + esc(syncCfg.key || '') + '</code> 的云端副本保留不变，但不再与本次同步关联。</p>' +
+        '<div class="sync-actions">' +
+        '<button class="btn btn-ghost sync-btn" type="button" data-action="sync-confirm-cancel">取消</button>' +
+        '<button class="btn btn-primary sync-btn" type="button" data-action="sync-confirm-ok">确认生成</button>' +
+        '</div></div>';
+    }
+    return '';
+  }
+
+  function syncDisabledViewHTML() {
+    var hasKey = isValidSyncKey(syncCfg.key);
+    var html = '<p class="sync-lead">同步学习进度（章节 / 错题本 / 考试历史），无账号、不收集个人信息、可随时关闭。</p>' +
+      '<ul class="sync-points">' +
+      '<li>只同步学习进度；主题设置与任何个人信息不会上传。</li>' +
+      '<li>同步码即凭证，请勿公开分享同步码。</li>' +
+      '<li>同步通常在数秒内完成，网络不佳时自动重试；多设备同步可能有约 1 分钟延迟。</li>' +
+      '</ul>';
+    if (hasKey) {
+      html += '<div class="sync-code-block"><span class="sync-code-label">已保存的同步码（同步已关闭）</span>' +
+        '<div class="sync-code-row"><code class="sync-code" data-sync-code>' + esc(syncCfg.key) + '</code>' +
+        '<button class="btn btn-ghost sync-btn sync-copy-btn" type="button" data-action="sync-copy">' + icon('copy') + '复制</button></div>' +
+        '<p class="sync-note">同步已关闭，本机保留此同步码以便重新开启；关闭期间不会发出任何同步请求。</p></div>';
+      if (syncUi.confirm) {
+        html += syncConfirmBlock(syncUi.confirm.kind);
+      } else {
+        html += '<div class="sync-actions">' +
+          '<button class="btn btn-primary sync-btn" type="button" data-action="sync-enable">' + icon('refresh') + '重新开启同步</button>' +
+          '<button class="btn btn-ghost sync-btn" type="button" data-action="sync-generate">生成新同步码</button>' +
+          '<button class="btn btn-ghost sync-btn" type="button" data-action="sync-enter-input">输入已有同步码</button>' +
+          '</div>';
+      }
+    } else if (syncUi.confirm) {
+      html += syncConfirmBlock(syncUi.confirm.kind);
+    } else {
+      html += '<div class="sync-actions">' +
+        '<button class="btn btn-primary sync-btn" type="button" data-action="sync-generate">' + icon('bolt') + '生成同步码</button>' +
+        '<button class="btn btn-ghost sync-btn" type="button" data-action="sync-enter-input">输入已有同步码</button>' +
+        '</div>';
+    }
+    return html;
+  }
+
+  function syncEnabledViewHTML(info) {
+    var html = '<p class="sync-lead">同步学习进度（章节 / 错题本 / 考试历史），无账号、不收集个人信息、可随时关闭。</p>' +
+      '<div class="sync-code-block"><span class="sync-code-label">同步码</span>' +
+      '<div class="sync-code-row"><code class="sync-code" data-sync-code>' + esc(syncCfg.key) + '</code>' +
+      '<button class="btn btn-ghost sync-btn sync-copy-btn" type="button" data-action="sync-copy">' + icon('copy') + '复制</button></div>' +
+      '<p class="sync-note">请勿公开分享同步码。在另一台设备打开本站 → 多设备同步 → 输入此码。</p></div>' +
+      '<div class="sync-status-row sync-status-' + info.dot + '" role="status" aria-live="polite">' +
+      '<span class="sync-dot sync-dot-' + info.dot + '" aria-hidden="true"></span>' +
+      '<span class="sync-status-text" data-sync-status>' + esc(info.status) + '</span></div>' +
+      '<p class="sync-note">同步通常在数秒内完成，网络不佳时自动重试；多设备同步可能有约 1 分钟延迟。</p>';
+    if (syncUi.confirm) {
+      html += syncConfirmBlock(syncUi.confirm.kind);
+    } else {
+      var syncing = syncState.status === 'syncing' || syncState.busy;
+      html += '<div class="sync-actions">' +
+        '<button class="btn btn-primary sync-btn" type="button" data-action="sync-now"' + (syncing ? ' disabled' : '') + '>' + icon('refresh') + '立即同步</button>' +
+        '<button class="btn btn-ghost sync-btn" type="button" data-action="sync-enter-input"' + (syncing ? ' disabled' : '') + '>输入其它同步码</button>' +
+        '<button class="btn btn-danger-ghost sync-btn sync-danger" type="button" data-action="sync-close">关闭同步</button>' +
+        '</div>';
+    }
+    return html;
+  }
+
+  function syncInputViewHTML() {
+    var key = syncUi.inputKey || '';
+    var confirming = syncUi.confirm && syncUi.confirm.kind === 'switch';
+    var bindBusy = !!syncState.bindBusy;
+    var html = '<p class="sync-lead">输入另一台设备上显示的 10 位同步码。绑定后将先拉取远端进度、与本机进度合并，再推送合并结果。</p>' +
+      '<label class="sync-field-label" for="sync-key-input">同步码</label>' +
+      '<input id="sync-key-input" class="sync-key-input" data-sync-input type="text" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="10" placeholder="输入 10 位同步码" value="' + escAttr(key) + '"' +
+      (confirming || bindBusy ? ' readonly' : '') + ' aria-describedby="sync-key-hint" aria-invalid="' + (syncUi.error ? 'true' : 'false') + '">' +
+      '<p class="sync-hint" id="sync-key-hint">10 位，仅含大写字母 A–Z 与数字 2–7；输入会自动转为大写并过滤非法字符。</p>';
+    if (syncUi.error) html += '<p class="sync-error" role="alert">' + esc(syncUi.error) + '</p>';
+    if (confirming) {
+      html += syncConfirmBlock('switch');
+    } else {
+      html += '<div class="sync-actions">' +
+        '<button class="btn btn-ghost sync-btn" type="button" data-action="sync-input-back"' + (bindBusy ? ' disabled' : '') + '>返回</button>' +
+        '<button class="btn btn-primary sync-btn" type="button" data-action="sync-bind"' + (bindBusy ? ' disabled' : '') + '>' + (bindBusy ? '绑定并同步中…' : '绑定') + '</button>' +
+        '</div>';
+    }
+    return html;
+  }
+
+  function syncModalHTML() {
+    var info = syncStatusInfo();
+    var body;
+    if (syncUi.view === 'input') body = syncInputViewHTML();
+    else if (syncCfg.enabled && isValidSyncKey(syncCfg.key)) body = syncEnabledViewHTML(info);
+    else body = syncDisabledViewHTML();
+    return '<div class="sync-modal-head"><h2 id="sync-modal-title">' + icon('refresh') + '<span>多设备同步</span></h2>' +
+      '<button class="icon-btn sync-x" type="button" data-action="sync-x" aria-label="关闭弹窗">' + icon('close') + '</button></div>' +
+      '<div class="modal-body sync-body">' + body + '</div>';
+  }
+
+  function renderSyncModal(opts) {
+    opts = opts || {};
+    if (!syncUi.open || !modalEl) return;
+    var modal = modalEl.querySelector('.sync-modal');
+    if (!modal) return;
+    var active = document.activeElement;
+    var focusAction = active && active.getAttribute ? active.getAttribute('data-action') : '';
+    var focusInput = !!(active && active.matches && active.matches('[data-sync-input]'));
+    modal.innerHTML = syncModalHTML();
+    var target = null;
+    if (opts.focusSelector) {
+      target = modal.querySelector(opts.focusSelector);
+    } else if (opts.focus) {
+      target = modal.querySelector('[data-action="sync-enable"], [data-action="sync-generate"], [data-action="sync-now"], [data-action="sync-confirm-ok"], [data-action="sync-bind"]');
+    } else if (focusInput) {
+      target = modal.querySelector('[data-sync-input]');
+    } else if (focusAction) {
+      target = modal.querySelector('[data-action="' + focusAction + '"]');
+      if (target && target.disabled) target = null;
+    }
+    if (!target || target.disabled) {
+      target = modal.querySelector('.sync-modal-body [data-action]:not([disabled]), .sync-modal-body [data-sync-input]') ||
+        modal.querySelector('[data-action="sync-x"]');
+    }
+    if (target) {
+      try { target.focus({ preventScroll: true }); } catch (e) { try { target.focus(); } catch (e2) { /* ignore */ } }
+      if (target.matches && target.matches('[data-sync-input]')) {
+        try { target.setSelectionRange(target.value.length, target.value.length); } catch (e3) { /* ignore */ }
+      }
+    }
+  }
+
+  function openSyncModal() {
+    var trigger = (document.activeElement && document.activeElement.getAttribute &&
+      document.activeElement.getAttribute('data-action') === 'sync-open')
+      ? document.activeElement
+      : document.querySelector('[data-action="sync-open"]');
+    closeModal();
+    syncUi.open = true;
+    syncUi.opener = trigger || null;
+    syncUi.view = 'main';
+    syncUi.confirm = null;
+    syncUi.pendingKey = '';
+    syncUi.inputKey = '';
+    syncUi.error = '';
+    var overlay = document.createElement('div');
+    overlay.className = 'modal-overlay sync-overlay';
+    overlay.innerHTML = '<div class="modal sync-modal" role="dialog" aria-modal="true" aria-labelledby="sync-modal-title"></div>';
+    document.body.appendChild(overlay);
+    modalEl = overlay;
+    overlay.addEventListener('click', function (e) { if (e.target === overlay) closeModal(); });
+    renderSyncModal({ focus: true });
+  }
+
+  function requestGenerateSync() {
+    if (syncState.busy) { showToast('正在同步，请稍候再试', 'warn'); return; }
+    if (isValidSyncKey(syncCfg.key)) {
+      syncUi.confirm = { kind: 'newkey' };
+      renderSyncModal({ focusSelector: '[data-action="sync-confirm-cancel"]' });
+      return;
+    }
+    generateAndEnableSync();
+  }
+
+  function requestBindSync() {
+    if (syncState.bindBusy || syncState.busy) return;
+    var inputEl = modalEl ? modalEl.querySelector('[data-sync-input]') : null;
+    var raw = inputEl ? inputEl.value : syncUi.inputKey;
+    var key = String(raw || '').toUpperCase().replace(/[^A-Z2-7]/g, '').slice(0, SYNC_KEY_LEN);
+    syncUi.inputKey = key;
+    if (inputEl && inputEl.value !== key) inputEl.value = key;
+    if (!isValidSyncKey(key)) {
+      syncUi.error = '请输入完整的 10 位同步码（仅含大写字母 A–Z 与数字 2–7）';
+      renderSyncModal({ focusSelector: '[data-sync-input]' });
+      return;
+    }
+    if (syncCfg.enabled && syncCfg.key === key) {
+      syncUi.view = 'main';
+      syncUi.confirm = null;
+      syncUi.error = '';
+      syncUi.inputKey = '';
+      renderSyncModal({ focusSelector: '[data-action="sync-now"]' });
+      showToast('当前已在使用该同步码');
+      return;
+    }
+    if (isValidSyncKey(syncCfg.key) && syncCfg.key !== key) {
+      syncUi.confirm = { kind: 'switch', key: key };
+      syncUi.pendingKey = key;
+      renderSyncModal({ focusSelector: '[data-action="sync-confirm-cancel"]' });
+      return;
+    }
+    bindSyncKey(key);
+  }
+
+  function copySyncKey() {
+    var key = syncCfg.key;
+    if (!isValidSyncKey(key)) return;
+    function manualFallback() {
+      /* navigator.clipboard 不可用或被拒：选中同步码并明确提示手动复制（不静默失败） */
+      var codeEl = modalEl ? modalEl.querySelector('[data-sync-code]') : null;
+      if (codeEl) {
+        try {
+          var range = document.createRange();
+          range.selectNodeContents(codeEl);
+          var sel = window.getSelection ? window.getSelection() : null;
+          if (sel) { sel.removeAllRanges(); sel.addRange(range); }
+        } catch (e2) { /* ignore */ }
+      }
+      showToast('复制失败，请手动选择同步码复制', 'warn');
+    }
+    var clip = navigator && navigator.clipboard;
+    if (clip && typeof clip.writeText === 'function') {
+      try {
+        var p = clip.writeText(key);
+        if (p && typeof p.then === 'function') {
+          p.then(function () { showToast('已复制同步码', 'ok'); }, manualFallback);
+          return;
+        }
+      } catch (e) { /* fall through */ }
+    }
+    manualFallback();
+  }
+
+  /* ============================================================
    * 初始化（DOMContentLoaded：全部数据已注册）
    * ============================================================ */
   function init() {
@@ -1901,6 +3201,7 @@
     app.setAttribute('data-dg-ready', '1');
 
     loadStore();
+    initSync();
     chapters = DG.chapters.slice().sort(function (a, b) { return (Number(a.num) || 0) - (Number(b.num) || 0); });
     qmap = Object.create(null);
     DG.questions.forEach(function (q) { if (q && q.id) qmap[q.id] = q; });
@@ -1932,7 +3233,15 @@
     }
     pendingAnchor = '';
     renderApp({ focus: false });
+    startInitialSync();
   }
+
+  /* 导出同步纯函数供测试（其余同步方法保持内部）；不改变 dg.v1 数据契约。 */
+  DG.sync = {
+    mergeStores: mergeStores,
+    buildPayload: buildPayload,
+    generateKey: generateKey
+  };
 
   function boot() {
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, { once: true });
