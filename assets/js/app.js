@@ -2987,7 +2987,7 @@
       '<ul class="sync-points">' +
       '<li>只同步学习进度；主题设置与任何个人信息不会上传。</li>' +
       '<li>同步码即凭证，请勿公开分享同步码。</li>' +
-      '<li>同步通常在数秒内完成，网络不佳时自动重试；多设备同步可能有约 1 分钟延迟。</li>' +
+      '<li>同步通常在数秒内完成，网络不佳时自动重试。</li>' +
       '</ul>';
     if (hasKey) {
       html += '<div class="sync-code-block"><span class="sync-code-label">已保存的同步码（同步已关闭）</span>' +
@@ -3023,7 +3023,7 @@
       '<div class="sync-status-row sync-status-' + info.dot + '" role="status" aria-live="polite">' +
       '<span class="sync-dot sync-dot-' + info.dot + '" aria-hidden="true"></span>' +
       '<span class="sync-status-text" data-sync-status>' + esc(info.status) + '</span></div>' +
-      '<p class="sync-note">同步通常在数秒内完成，网络不佳时自动重试；多设备同步可能有约 1 分钟延迟。</p>';
+      '<p class="sync-note">同步通常在数秒内完成，网络不佳时自动重试。</p>';
     if (syncUi.confirm) {
       html += syncConfirmBlock(syncUi.confirm.kind);
     } else {
