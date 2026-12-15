@@ -1,3 +1,6 @@
+> ⚠️ **备选方案（未部署）**：当前线上同步服务为家里服务器上的 Go + SQLite 实现（`server/`），端点 `https://dgsync.zhencheng.win`（Cloudflare Tunnel → `192.168.31.170:8787`）。
+> 本目录的 Cloudflare Worker + D1 实现保留作参考，未部署、未配置路由；如要启用需改 `wrangler.toml` 路由/域名并更换客户端 `SYNC_ENDPOINT`。
+
 # 同步 Worker（Cloudflare Workers + D1）
 
 低压电工课程「多设备进度同步」的后端：一个无状态 Cloudflare Worker + Cloudflare D1（SQLite），
