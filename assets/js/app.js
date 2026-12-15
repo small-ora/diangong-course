@@ -44,7 +44,7 @@
 
   /* 多设备同步（SPEC §14）：离线优先，localStorage 仍是唯一真相源。
      SYNC_ENDPOINT 是唯一允许的外部请求端点（validate 项 6 白名单）。 */
-  var SYNC_ENDPOINT = 'https://sync.zhencheng.win';
+  var SYNC_ENDPOINT = 'https://dgsync.zhencheng.win';
   var SYNC_STORE_KEY = 'dg.sync';
   var SYNC_KEY_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
   var SYNC_KEY_LEN = 10;

@@ -48,7 +48,7 @@ const BANK_RANGES = {
 };
 const Q_BANK_TOTAL = { total: 320, judge: 180, single: 140 };
 /* SPEC §14：同步服务是唯一允许的外部端点；项 6 仅放行该 origin，其余外链仍 FAIL */
-const SYNC_ORIGIN = 'https://sync.zhencheng.win';
+const SYNC_ORIGIN = 'https://dgsync.zhencheng.win';
 
 /* ============================================================
  * 参数解析
@@ -564,8 +564,8 @@ function checkNoExternal() {
   const violations = [];
   const allowedSync = [];   /* 按 SPEC §14 白名单放行的同步端点命中记录 */
   const isRemote = (u) => /^(?:https?:)?\/\//i.test(String(u).trim());
-  /* SPEC §14：仅放行同步端点 origin（https://sync.zhencheng.win）；其余 http(s)/协议相对引用仍 FAIL。
-     协议相对 //sync.zhencheng.win 以站点 https 上下文解析；http:// 或其它 origin 一律不放行。 */
+  /* SPEC §14：仅放行同步端点 origin（https://dgsync.zhencheng.win）；其余 http(s)/协议相对引用仍 FAIL。
+     协议相对 //dgsync.zhencheng.win 以站点 https 上下文解析；http:// 或其它 origin 一律不放行。 */
   const isAllowedSyncUrl = (u) => {
     try {
       const resolved = new URL(String(u).trim(), 'https://diangong.zhencheng.win/');
@@ -582,7 +582,7 @@ function checkNoExternal() {
       }
       violations.push(`${rel(file)}:${lineOf(idx)} [${kind}] ${String(value).trim().slice(0, 80)}`);
     };
-    /* 文件内声明的绝对 URL 常量（如 SYNC_ENDPOINT = 'https://sync.zhencheng.win'）：
+    /* 文件内声明的绝对 URL 常量（如 SYNC_ENDPOINT = 'https://dgsync.zhencheng.win'）：
        常量本身不是资源引用；若在 fetch()/XHR 表达式中被引用，则按其值走同一白名单判定。 */
     const constUrls = new Map();
     const constRe = /\b(?:var|let|const)\s+([A-Za-z_$][\w$]*)\s*=\s*["'`]((?:https?:)?\/\/[^"'`]+)["'`]/g;
