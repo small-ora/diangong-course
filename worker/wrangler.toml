@@ -1,0 +1,25 @@
+# 低压电工课程 · 多设备同步 Worker 部署配置（Cloudflare Workers + D1）
+# 契约见 docs/SPEC.md §14；部署步骤见 worker/README.md。
+
+name = "dg-sync"
+main = "sync-worker.js"
+compatibility_date = "2025-06-01"
+workers_dev = false
+
+[vars]
+# 允许的站点源（逗号分隔）；生产仅站点自身。本地联调可在末尾追加 http://localhost:8080。
+ALLOWED_ORIGINS = "https://diangong.zhencheng.win"
+
+[[d1_databases]]
+binding = "DG_DB"
+database_name = "dg-sync"
+# 部署前替换为 `npx wrangler d1 create dg-sync` 返回的 database_id（lead 执行）。
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+[triggers]
+# 每日 UTC 03:17（北京时间 11:17）清理：state 保留 180 天、rate 保留 48 小时。
+crons = ["17 3 * * *"]
+
+[[routes]]
+pattern = "sync.zhencheng.win/*"
+zone_name = "zhencheng.win"

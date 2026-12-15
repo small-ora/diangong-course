@@ -47,6 +47,8 @@ const BANK_RANGES = {
   b: { label: '题库 B（ch09–ch17）', min: 9, max: 17, target: 160, judge: 100, single: 75, idMin: 200, idMax: 399 }
 };
 const Q_BANK_TOTAL = { total: 320, judge: 180, single: 140 };
+/* SPEC §14：同步服务是唯一允许的外部端点；项 6 仅放行该 origin，其余外链仍 FAIL */
+const SYNC_ORIGIN = 'https://dgsync.zhencheng.win';
 
 /* ============================================================
  * 参数解析
@@ -560,12 +562,50 @@ function checkNoExternal() {
   for (const f of walkFiles(join(ROOT, 'assets/js'), '.js', [])) files.push(f);
   for (const f of walkFiles(join(ROOT, 'data'), '.js', [])) files.push(f);
   const violations = [];
+  const allowedSync = [];   /* 按 SPEC §14 白名单放行的同步端点命中记录 */
   const isRemote = (u) => /^(?:https?:)?\/\//i.test(String(u).trim());
+  /* SPEC §14：仅放行同步端点 origin（https://dgsync.zhencheng.win）；其余 http(s)/协议相对引用仍 FAIL。
+     协议相对 //dgsync.zhencheng.win 以站点 https 上下文解析；http:// 或其它 origin 一律不放行。 */
+  const isAllowedSyncUrl = (u) => {
+    try {
+      const resolved = new URL(String(u).trim(), 'https://diangong.zhencheng.win/');
+      return resolved.origin === SYNC_ORIGIN;
+    } catch (e) { return false; }
+  };
   const scan = (file, src) => {
+    const lineOf = (idx) => src.slice(0, idx).split('\n').length;
     const push = (idx, kind, value) => {
       if (!isRemote(value)) return;
-      const line = src.slice(0, idx).split('\n').length;
-      violations.push(`${rel(file)}:${line} [${kind}] ${String(value).trim().slice(0, 80)}`);
+      if (isAllowedSyncUrl(value)) {
+        allowedSync.push(`${rel(file)}:${lineOf(idx)} [${kind}]`);
+        return;
+      }
+      violations.push(`${rel(file)}:${lineOf(idx)} [${kind}] ${String(value).trim().slice(0, 80)}`);
+    };
+    /* 文件内声明的绝对 URL 常量（如 SYNC_ENDPOINT = 'https://dgsync.zhencheng.win'）：
+       常量本身不是资源引用；若在 fetch()/XHR 表达式中被引用，则按其值走同一白名单判定。 */
+    const constUrls = new Map();
+    const constRe = /\b(?:var|let|const)\s+([A-Za-z_$][\w$]*)\s*=\s*["'`]((?:https?:)?\/\/[^"'`]+)["'`]/g;
+    let cm;
+    while ((cm = constRe.exec(src))) {
+      constUrls.set(cm[1], cm[2]);
+      if (isAllowedSyncUrl(cm[2])) allowedSync.push(`${rel(file)}:${lineOf(cm.index)} [sync-endpoint]`);
+    }
+    const pushExpr = (idx, kind, expr) => {
+      /* fetch(...) / XHR.open(...) 的 URL 参数可能是表达式（字符串/模板/拼接）：
+         提取其中的绝对 URL 逐个判定；无绝对 URL 时再解析表达式中引用的 URL 常量。 */
+      let found = false;
+      const urlRe2 = /(?:https?:)?\/\/[^\s"'`)]+/gi;
+      let um;
+      while ((um = urlRe2.exec(expr))) { found = true; push(idx + um.index, kind, um[0]); }
+      if (!found) {
+        const identRe = /\b([A-Za-z_$][\w$]*)\b/g;
+        let im;
+        while ((im = identRe.exec(expr))) {
+          if (constUrls.has(im[1])) { found = true; push(idx + im.index, kind, constUrls.get(im[1])); }
+        }
+      }
+      return found;
     };
     let m;
     const attrRe = /\b(?:src|href)\s*=\s*["']([^"']*)["']/gi;
@@ -574,16 +614,17 @@ function checkNoExternal() {
     while ((m = importRe.exec(src))) push(m.index, '@import', m[1]);
     const urlRe = /url\(\s*["']?([^"')]*)["']?\s*\)/gi;
     while ((m = urlRe.exec(src))) push(m.index, 'url()', m[1]);
-    const fetchRe = /fetch\s*\(\s*["'`]([^"'`]*)["'`]/gi;
-    while ((m = fetchRe.exec(src))) push(m.index, 'fetch()', m[1]);
-    const xhrRe = /\.open\s*\(\s*["'][A-Z]+["']\s*,\s*["']([^"']*)["']/gi;
-    while ((m = xhrRe.exec(src))) push(m.index, 'XMLHttpRequest', m[1]);
+    const fetchRe = /fetch\s*\(([^\n]*)/gi;
+    while ((m = fetchRe.exec(src))) pushExpr(m.index, 'fetch()', m[1]);
+    const xhrRe = /\.open\s*\(\s*["'][A-Z]+["']\s*,\s*([^\n]*)/gi;
+    while ((m = xhrRe.exec(src))) pushExpr(m.index, 'XMLHttpRequest', m[1]);
   };
   for (const f of files) {
     try { scan(f, readFileSync(f, 'utf8')); } catch (e) { violations.push(`${rel(f)}: 读取失败 ${e.message}`); }
   }
-  const detail = `扫描 ${files.length} 个文件（index/css/js/data），未发现 http(s)/协议相对资源引用`;
-  addResult(6, violations.length ? 'FAIL' : 'PASS', violations.length ? `发现 ${violations.length} 处外部资源引用：${shortList(violations, 10)}` : detail);
+  const whitelistNote = `已按 SPEC §14 放行同步端点 ${SYNC_ORIGIN}` + (allowedSync.length ? `（命中 ${allowedSync.length} 处）` : '');
+  const detail = `扫描 ${files.length} 个文件（index/css/js/data），未发现外部资源引用；${whitelistNote}`;
+  addResult(6, violations.length ? 'FAIL' : 'PASS', violations.length ? `发现 ${violations.length} 处外部资源引用（${whitelistNote}）：${shortList(violations, 10)}` : detail);
 }
 
 /* ============================================================

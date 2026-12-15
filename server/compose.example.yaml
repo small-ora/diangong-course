@@ -1,0 +1,31 @@
+# 部署示例：拷到 /opt/dg-sync/docker-compose.yml（或任意持久目录），按实际路径调整
+# 前置：docker build -t dg-sync:1 <repo>/server
+services:
+  dg-sync:
+    image: dg-sync:1
+    pull_policy: never
+    container_name: dg-sync
+    restart: unless-stopped
+    ports:
+      - "192.168.31.170:8787:8787"   # 仅 LAN 监听；公网经 Cloudflare Tunnel 访问
+    volumes:
+      - /opt/dg-sync/data:/data
+      - /opt/dg-sync/backups:/backups
+    environment:
+      LISTEN_ADDR: ":8787"
+      DB_PATH: "/data/sync.db"
+      ALLOWED_ORIGINS: "https://diangong.zhencheng.win"
+      RATE_LIMIT: "120"
+      STATE_RETENTION_DAYS: "180"
+      RATE_RETENTION_HOURS: "48"
+      BACKUP_DIR: "/backups"
+      BACKUP_KEEP: "14"
+    read_only: true
+    user: "65532:65532"
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "2m"
+        max-file: "2"

@@ -15,8 +15,11 @@
 
 ## 2. 非目标
 
-- 不做后端/账号/云同步（进度存 localStorage）；不做视频；不做付费内容。
-- 不引入任何外部 CDN（字体/JS 库/图标库全部本地或内联；中国大陆访问 GitHub Pages 可能较慢，必须零外链）。
+- 不做账号体系/用户注册；不收集任何个人信息（进度仅存本机 localStorage）；不做视频；不做付费内容。
+- **v1.1 修订**：提供**可选**的多设备同步（家里服务器 Go+SQLite（Docker），无账号，同步码即凭证，可随时关闭），
+  同步失败不影响本地学习。除此唯一端点和用户主动开启的同步外，无其他后端/外联。
+- 不引入任何外部 CDN（字体/JS 库/图标库全部本地或内联；中国大陆访问 GitHub Pages 可能较慢，**资源**必须零外链，
+  唯一例外是 §14 的同步 API 端点）。
 - 不引入构建步骤与 npm 依赖：原生 HTML/CSS/JS，`python3 -m http.server` 即可预览。
 - 不承诺押题命中率；不编造法规条文号与精确统计数据（不确定处用定性表述）。
 - 不做多语言；不做 PWA Service Worker（避免缓存更新问题）。
@@ -232,6 +235,7 @@ dark: --bg:#0B1220 --bg-soft:#0E1729 --card:#121C30 --card-2:#182338
   4) 16 demo id 全部注册；章节引用的 demo id 与 quiz qids 全部存在；
   5) index.html script 清单与文件一一对应；
   6) 零外链：index/css/js/data 中不得出现 `http(s)://` 资源引用（README/docs 除外；数据内法规名称等纯文本除外——只检查 src/href/@import/url()/fetch 形态）；
+     **v1.2 白名单**：仅允许同步端点 `https://dgsync.zhencheng.win`（见 §14），其余仍 FAIL。
   7) 输出统计摘要（章/题/demo 计数、字数）与逐项 PASS/FAIL，任一 FAIL 退出码 1。
 
 ## 11. 部署（lead 执行，已获用户授权）
@@ -270,3 +274,70 @@ dark: --bg:#0B1220 --bg-soft:#0E1729 --card:#121C30 --card-2:#182338
 - **子代理产出质量/偷懒**：每代理 prompt 附完整契约+验收自查清单；集成时 validate+浏览器实测，不达标退回重做。
 - **国内访问 Pages 慢**：零外链、总体积控制（目标 <1.5MB）、系统字体。
 - **localStorage 隐私**：仅存学习数据，无个人信息；README 说明。
+
+## 14. 多设备进度同步（v1.2，2026-12-15）
+
+> 用户 2026-12-15 选择「自动同步」方案；因家里已有服务器与 Cloudflare Tunnel，最终改为**家里服务器部署**（数据留在家、无需 Cloudflare API Token）。
+> 端点 `https://dgsync.zhencheng.win`（Cloudflare Tunnel → `192.168.31.170:8787`）；后端 **Go + SQLite**，Docker 运行在 170。
+> 本节是对 v1 非目标与零外链约束的**受控修订**，其余契约不变。
+
+### 14.1 架构与边界
+
+- 同步服务：家里服务器 170 上的 Docker 容器 `dg-sync`（Go 单二进制 + SQLite，`FROM scratch` 镜像约 10MB），只监听 LAN `192.168.31.170:8787`；
+  对外经现有 Cloudflare Tunnel 暴露为 `https://dgsync.zhencheng.win`（不开放公网端口、不需要 Cloudflare API Token）。代码在 `server/`；
+  `worker/` 为研究阶段的 Cloudflare Worker + D1 备选实现（未部署，保留作参考）。
+- 该端点是**唯一允许的外部请求**（validate 项 6 白名单，§10）；其余资源仍零外链、零第三方依赖。
+- 站点继续离线优先：localStorage `dg.v1` 是唯一真相源，同步只做合并；同步失败/关闭/家里服务离线时本地功能完全不受影响。
+- 同步标识：10 位 base32（`A–Z2–7`）随机「同步码」，存 localStorage `dg.sync`。同步码即凭证，**无账号、无密码、无个人信息**。
+- 同步数据：`completed` / `wrong` / `history` / `lastChapter`（**不含** theme、不含任何个人信息）。
+- 关闭同步后不再发请求；服务端副本保留 180 天（每小时清理 `state.updated_at` 早于 180 天者、`rate` 早于 48 小时者）；每日自动备份到 `/backups`（保留 14 份）。
+
+### 14.2 API 契约（冻结）
+
+| 方法/路径 | 请求 | 响应 |
+| --- | --- | --- |
+| `GET /api/pull?key=K` | key=10 位 base32 | `200 {ok:true, rev:int, data:object\|null, updatedAt:int}`；无记录 `rev:0, data:null` |
+| `POST /api/push` | JSON `{key, baseRev:int, data:object}` | `200 {ok:true, rev:int}`；`baseRev` 与存储 rev 不符 → `409 {ok:false, conflict:true, rev, data}` |
+| `OPTIONS /api/*` | 预检 | `204` + CORS 头 |
+| 错误 | — | `400` 参数/JSON 非法；`413` 请求体 >64KB；`405` 方法不允许；`429` 频率超限；`500` 存储错误 |
+
+- 存储：SQLite（WAL）表 `state(k TEXT PRIMARY KEY, rev INTEGER, data TEXT, updated_at INTEGER)` 与 `rate(k, hour, n)`；
+  首次写入 `INSERT ... ON CONFLICT DO NOTHING`，递增 `UPDATE ... WHERE k=? AND rev=?`，changes=0 → 409 返回当前行；
+  无记录且 `baseRev>0` → 409 `rev:0, data:null`。单连接串行 + 事务，按 baseRev 原子判重，防并发覆盖。
+- 清理与备份：服务启动时及每小时清理过期数据；每日 04:00 UTC 左右 `VACUUM INTO` 备份并轮转保留 14 份；`healthz` 供容器健康检查。
+- CORS：仅允许站点源（生产 `https://diangong.zhencheng.win`；本地开发源由容器变量 `ALLOWED_ORIGINS` 控制）。
+- 头：`Cache-Control: no-store`、`Content-Type: application/json; charset=utf-8`、`X-Content-Type-Options: nosniff`、`Vary: Origin`。
+- 请求体上限 64KB；key 必须匹配 `^[A-Z2-7]{10}$`；rev 单调递增。
+- 限流（防滥用）：每同步码每小时最多 120 次请求（pull/push 共享），超限 429 + `Retry-After`。
+- 隐私：服务端只存学习进度 JSON，不记录 IP/UA/同步码请求日志，不存任何可识别个人的信息。
+
+### 14.3 合并语义（客户端，纯函数）
+
+- `completed`：并集；同一章保留**较早**完成时间戳；
+- `wrong`：按 qid 合并，`n` 取较大值、`at` 取较晚值；
+- `history`：按 `(at, score, total)` 去重合并，保留最近 10 条；
+- `lastChapter`：本机为空则取远端，否则保留本机（“最后阅读”属本机体验）；
+- `theme`：不同步（各设备独立）。
+- 冲突（409）：先把远端合并进本地，再以服务端 rev 重推，最多 3 次；仍失败则保留本地并在 UI 提示“稍后自动重试”。
+
+### 14.4 同步时机与降级
+
+- 页面初始化后（同步已开启）拉取一次并合并；本地变更后 2.5s 防抖推送；页面隐藏 `pagehide` 时尽力冲刷。
+- 网络失败：状态显示“离线”，退避重试（15s/30s/60s/300s 封顶），`online` 事件立即重试；不阻塞任何学习功能。
+- 延迟：同步延迟主要来自 2.5s 防抖与失败退避；家里服务离线/断网时自动重试，恢复后补同步。
+- 可用性：家里服务器/宽带离线期间不能同步（本地学习不受影响）；服务端数据由 SQLite 备份覆盖。
+
+### 14.5 追加 AC
+
+| # | AC | 验证方式 |
+| --- | --- | --- |
+| AC13 | 两台设备使用同一同步码可同步进度/错题/考试历史；并发冲突不丢数据（合并语义生效） | 线上双上下文 + 真实端点；409 场景断言合并结果 |
+| AC14 | 同步失败（离线/端点 5xx）不影响本地学习，恢复后自动补同步；关闭同步后不再外发请求 | 断网/停服注入 + 请求计数断言 |
+
+## 15. 版本记录
+
+| 版本 | 日期 | 变更 |
+| --- | --- | --- |
+| v1 | 2026-12-12 | 初版（17 章/390 题/16 动画/考试/部署 Pages） |
+| v1.1 | 2026-12-15 | 多设备同步（Cloudflare Worker + D1）；域名 `diangong.zhencheng.win` |
+| v1.2 | 2026-12-15 | 同步服务改部署在家里服务器：Go + SQLite，Docker on 170，端点 `dgsync.zhencheng.win`；Worker + D1 降为备选（`worker/`） |
