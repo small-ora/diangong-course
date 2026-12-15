@@ -8,6 +8,11 @@
  *   CREATE TABLE IF NOT EXISTS state (k TEXT PRIMARY KEY, rev INTEGER NOT NULL, data TEXT NOT NULL, updated_at INTEGER NOT NULL);
  *   CREATE TABLE IF NOT EXISTS rate (k TEXT NOT NULL, hour INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(k, hour));
  *
+ * 保留策略（D1 无原生 TTL）：每日 Cron（wrangler.toml `[triggers] crons = ["17 3 * * *"]`，UTC 03:17）执行
+ *   - `DELETE FROM state WHERE updated_at < ?`（now - 180 天）
+ *   - `DELETE FROM rate  WHERE hour < ?`（当前小时 - 48）
+ *   清理失败静默吞掉（不抛错、不打印日志），次日重试；手动清理 SQL 见 README。
+ *
  * 并发语义（无内存锁，依赖 D1 单条语句原子性）：
  *   - 首次推送（baseRev=0）：`INSERT ... ON CONFLICT(k) DO NOTHING`；meta.changes=0 说明已有记录
  *     → 读当前行返回 409，绝不覆盖。
@@ -29,6 +34,8 @@ const SYNC_KEY_RE = /^[A-Z2-7]{10}$/;
 const MAX_BODY_BYTES = 64 * 1024; // 请求体上限 64KB
 const DEFAULT_RATE_LIMIT = 120; // 每同步码每小时请求上限
 const HOUR_MS = 60 * 60 * 1000;
+const STATE_RETENTION_MS = 180 * 24 * 60 * 60 * 1000; // state 保留 180 天
+const RATE_RETENTION_HOURS = 48; // rate 保留 48 小时
 
 /** 与 README 的 schema 保持一致；Fake D1 测试按这些模板识别语句。 */
 const SQL = {
@@ -38,6 +45,8 @@ const SQL = {
   selectState: 'SELECT rev, data, updated_at FROM state WHERE k=?',
   rateUpsert:
     'INSERT INTO rate(k,hour,n) VALUES(?,?,1) ON CONFLICT(k,hour) DO UPDATE SET n=n+1 RETURNING n',
+  deleteExpiredState: 'DELETE FROM state WHERE updated_at < ?',
+  deleteExpiredRate: 'DELETE FROM rate WHERE hour < ?',
 };
 
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
@@ -172,6 +181,33 @@ async function selectState(env, key) {
   const row = await env.DG_DB.prepare(SQL.selectState).bind(key).first();
   if (row === null || row === undefined) return null;
   return parseStateRow(row);
+}
+
+/**
+ * 每日 Cron 清理：state 保留 180 天、rate 保留 48 小时。
+ * 优先用 D1 batch（单事务，任一语句失败则整体回滚）；环境不支持 batch 时退化为两条 run()。
+ * 任何异常（表缺失/绑定缺失/语句失败）都在此吞掉：不抛出、不打印日志；返回结果仅供本地测试，运行时忽略。
+ * @returns {Promise<{ok: boolean, stateCutoff?: number, rateCutoff?: number}>}
+ */
+async function runCleanup(env, now = Date.now()) {
+  const stateCutoff = now - STATE_RETENTION_MS;
+  const rateCutoff = Math.floor(now / HOUR_MS) - RATE_RETENTION_HOURS;
+  try {
+    const db = env && env.DG_DB;
+    if (!db) return { ok: false };
+    if (typeof db.batch === 'function') {
+      await db.batch([
+        db.prepare(SQL.deleteExpiredState).bind(stateCutoff),
+        db.prepare(SQL.deleteExpiredRate).bind(rateCutoff),
+      ]);
+    } else {
+      await db.prepare(SQL.deleteExpiredState).bind(stateCutoff).run();
+      await db.prepare(SQL.deleteExpiredRate).bind(rateCutoff).run();
+    }
+    return { ok: true, stateCutoff, rateCutoff };
+  } catch {
+    return { ok: false };
+  }
 }
 
 /** 读取请求体，硬上限 64KB：先看 Content-Length，再流式累计字节数。 */
@@ -366,5 +402,23 @@ export default {
       // D1 异常（表缺失/超限/连接失败/行损坏等）统一 500 db_error；不打日志，避免泄露同步码/数据。
       return errorResponse(500, 'db_error', origin);
     }
+  },
+
+  /**
+   * 每日 Cron（wrangler.toml `[triggers] crons = ["17 3 * * *"]`，UTC 03:17）：
+   * 清理 180 天前的 state 与 48 小时前的 rate 计数。
+   * 异常已在 runCleanup 内吞掉（不抛错、不打印）；返回结果仅供本地测试，运行时忽略。
+   */
+  async scheduled(event, env, ctx) {
+    const work = runCleanup(env);
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      try {
+        // 与下方 await 同一个 promise；即使运行时只等待 waitUntil，也能保证清理完成。
+        ctx.waitUntil(work);
+      } catch {
+        /* waitUntil 不可用时忽略，下方仍会 await */
+      }
+    }
+    return await work;
   },
 };

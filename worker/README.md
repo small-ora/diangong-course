@@ -5,7 +5,7 @@
 站点始终离线优先，同步失败不影响本地学习。
 
 - 端点：`https://sync.zhencheng.win`（`ALLOWED_ORIGINS` 仅放行站点源 `https://diangong.zhencheng.win`）
-- 实现：`sync-worker.js`（ES module，`export default { fetch(request, env) }`）；配置：`wrangler.toml`
+- 实现：`sync-worker.js`（ES module，`export default { fetch(request, env), scheduled(event, env, ctx) }`）；配置：`wrangler.toml`
 - 存储：D1 binding `DG_DB`（database_name `dg-sync`），两张表：
 
   ```sql
@@ -16,6 +16,8 @@
   - `state`：每个同步码一行。`k` = 10 位同步码，`rev` 单调递增，`data` = 学习进度 JSON 文本，
     `updated_at` = 写入时刻 Unix **毫秒**。
   - `rate`：每个同步码每小时一行。`hour` = Unix 小时序号（`floor(Date.now()/3600000)`），`n` = 该小时请求计数。
+- 保留策略：D1 无原生 TTL，由**每日 Cron**（`[triggers] crons = ["17 3 * * *"]`，UTC 03:17 = 北京时间 11:17）
+  清理：`state` 保留 180 天、`rate` 保留 48 小时（`scheduled` 处理器，见下）。
 - 隐私：Worker 不打印日志、不记录 IP/UA；D1 只存学习进度与限流计数，不含任何个人信息。
 
 ## API 速查
@@ -46,7 +48,8 @@ push 的 rev 规则（存储无记录时按 rev=0 看待）：
 - 并发：不使用内存锁；首次 push 用 `INSERT ... DO NOTHING` 的 `meta.changes` 判成败，递增 push 用
   `UPDATE ... WHERE k=? AND rev=?` 的 `meta.changes` 判成败，`0` 即冲突（读当前行返回 409）。
   D1 单条 SQL 原子、写操作在主库串行化，跨 isolate 并发也不会静默覆盖。
-- 存储无 TTL：D1 不自动过期；180 天保留/限流计数清理见「轮换与删除」。
+- 保留策略：每日 Cron（UTC 03:17）自动删除 180 天未更新的 `state` 与 48 小时前的 `rate`；
+  手动清理命令保留在「轮换与删除」。
 
 ## 部署
 
@@ -93,6 +96,8 @@ push 的 rev 规则（存储无记录时按 rev=0 看待）：
    ```
 
    输出应包含路由 `sync.zhencheng.win/*`；`workers_dev = false` 表示不暴露 `*.workers.dev`。
+   配置中的 `[triggers] crons = ["17 3 * * *"]` 会随 `deploy` 一起生效（每日 UTC 03:17 触发 `scheduled` 清理）；
+   可在 Dashboard → Workers → `dg-sync` → Settings → Triggers 查看 Cron Trigger 并手动 Trigger test。
 
 6. 冒烟验证：
 
@@ -154,16 +159,23 @@ Account 资源限定为对应账号，Zone 资源限定为 `zhencheng.win`。不
   npx wrangler d1 execute dg-sync --remote --command "SELECT * FROM rate WHERE k='<同步码>' ORDER BY hour DESC"
   ```
 
-- **定时清理（可选，D1 无 TTL）**：
+- **自动清理（每日 Cron）**：`sync-worker.js` 的 `scheduled` 处理器每天 UTC 03:17（北京时间 11:17）执行：
+
+  - `DELETE FROM state WHERE updated_at < now - 180 天`（`now - 180*24*3600*1000`，Unix 毫秒）
+  - `DELETE FROM rate WHERE hour < 当前小时 - 48`（Unix 小时序号）
+
+  两条 DELETE 用 `env.DG_DB.batch([...])` 在同一事务中执行：任一失败则整体回滚；清理失败静默吞掉
+  （不抛错、不打印日志），次日 Cron 自动重试。`state` 数据最迟在下一次 Cron 后过期（即过期时间点后
+  最多约 24 小时），符合「保留 180 天 / 48 小时」的策略。可在 Dashboard 的 Cron Trigger 处手动 Trigger test。
+
+- **手动清理（立即生效，可选）**：与 Cron 使用相同条件，适合需要立刻删除旧数据时：
 
   ```bash
   # 清理 48 小时前的限流计数（hour 为 Unix 小时序号）
   npx wrangler d1 execute dg-sync --remote --command "DELETE FROM rate WHERE hour < CAST(strftime('%s','now') AS INTEGER)/3600 - 48"
-  # 清理 180 天未更新的同步数据（updated_at 为 Unix 毫秒，对应原 KV 的 180 天保留）
+  # 清理 180 天未更新的同步数据（updated_at 为 Unix 毫秒）
   npx wrangler d1 execute dg-sync --remote --command "DELETE FROM state WHERE updated_at < (CAST(strftime('%s','now') AS INTEGER) - 180*86400) * 1000"
   ```
-
-  目前未内置 Cron Trigger；如需自动 180 天过期，可加定时任务执行上述 SQL。
 
 - **下线同步服务**：站点关闭同步入口（客户端停止发请求）→ `npx wrangler delete`（删 Worker 与路由）→ 删除 `sync` 的 A 记录 → 删 D1：
 
@@ -180,6 +192,7 @@ Account 资源限定为对应账号，Zone 资源限定为 `zhencheng.win`。不
 - 估算：每次 pull ≈ 2 行读 + 1 行写（限流 UPSERT + state SELECT）；每次 push ≈ 2 行读 + 2 行写
   （限流 UPSERT + state INSERT/UPDATE；冲突时多 1 行读）；429 仍写 1 行限流计数。
   按 10 万请求/天，D1 写上限约在 5 万次 push 时触顶；读与存储远不构成瓶颈。个人使用远低于额度。
+- 每日 Cron 仅 1 次/天，触发 2 条 DELETE（按过期行数计写）；开销可忽略，不改变上述量级。
 - 免费额度用尽：D1 日读写超限会直接报错 → Worker 返回 `500 db_error`（客户端退避重试；UTC 0 点重置）；
   升级 Workers Paid 可解除。D1 主库为单点（可用 `--location` 就近创建，延迟取决于到主库的 RTT）。
 
@@ -194,8 +207,12 @@ Account 资源限定为对应账号，Zone 资源限定为 `zhencheng.win`。不
   若未来引入 Sessions API/读复制，需使用 `withSession('first-primary')` 保持同样保证。
 - **无记录 + `baseRev>0` → 409 `{rev:0, data:null}`**：不再像旧 KV 实现那样写 `rev=1`；按
   「`baseRev` 与存储 rev 不符 → 409」处理，客户端合并（空操作）后以 `rev=0` 重推即可创建。
-- **无 TTL**：D1 不自动过期；关闭同步后服务端副本保留至手动删除或执行清理 SQL（见上）。
-- **限流**：按同步码计数（不记 IP/UA，隐私要求），持有同步码者可耗尽该码小时配额；`rate` 表按小时累积，建议定期清理。
+- **保留与清理**：D1 无原生 TTL；每日 Cron（UTC 03:17）清理 `updated_at` 早于 180 天的 `state` 与
+  `hour` 早于 48 小时前的 `rate`。因此数据删除相对过期时间点最多延迟约 24 小时；Cron 失败静默吞掉、
+  次日自动重试（不打印日志，无告警；如需可观测性可后续接 Workers Logs/Analytics）。需要立即删除时用
+  「轮换与删除」中的手动 SQL；关闭同步后服务端副本同样按此策略过期或可手动删除。
+- **限流**：按同步码计数（不记 IP/UA，隐私要求），持有同步码者可耗尽该码小时配额；`rate` 表按小时累积，
+  由每日 Cron 清理 48 小时前的行（也可手动清理）。
 - **从 KV 版切换**：按计划 KV 版尚未部署（部署在集成步骤），通常无需迁移数据。若此前已部署过 KV：数据不会
   自动迁移；D1 空库首次 `pull` 返回 rev 0，客户端会以本地进度以 `baseRev=0` 重推创建记录（各设备本地已有进度
   会自然汇合），也可把 KV 导出后经 `d1 execute` 导入（当前未提供迁移脚本）。
@@ -205,7 +222,7 @@ Account 资源限定为对应账号，Zone 资源限定为 `zhencheng.win`。不
 ## 本地自测
 
 本次交付的契约测试脚本放在仓库外 `/tmp/sync-worker-test.mjs`（不入库），用语义真实的 FakeD1
-（按 SQL 模板识别、真实 changes/冲突/RETURNING 语义）覆盖全部契约与并发/CAS 场景：
+（按 SQL 模板识别、真实 changes/冲突/RETURNING/事务回滚语义）覆盖全部契约、并发/CAS 与 Cron 清理场景：
 
 ```bash
 node --check worker/sync-worker.js
