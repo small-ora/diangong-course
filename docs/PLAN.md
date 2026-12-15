@@ -76,7 +76,15 @@ validate 的 --stubs/--chapters/--bank 分段模式由 ui 在 3a 实现，供各
 | 11 | Worker 端：`worker/sync-worker.js` + `wrangler.toml` + README（KV 绑定/路由/限流/CORS/409） | sync-worker 子代理 | worker/** | node 内联测试（stub Request/KV）+ 契约用例 | SPEC_BASE_2 |
 | 12 | 客户端：app.js 同步引擎（生成/绑定同步码、拉取/防抖推送/409 合并/退避重试/状态）+ 页脚入口与弹窗 UI + style.css + validate 白名单 | sync-client 子代理 | assets/js/app.js, assets/css/style.css, tools/validate.mjs | Playwright 双上下文 + route mock（AC13/14）+ validate 全量 | commit S12 |
 | 13 | 集成：部署 Worker（Cloudflare token）→ 站点端点联调 → 线上双设备实测 | lead | worker 部署/线上 | AC13/14 线上证据 | 删除 Worker/关闭同步 |
+| 13' | **改道（用户 12-15 决定）**：同步服务部署到家里服务器 170：Go+SQLite、Docker（scratch 镜像 14.6MB）、Cloudflare Tunnel `dgsync.zhencheng.win`→`192.168.31.170:8787`；不再需要 Cloudflare token/Worker/D1（`worker/` 降为备选） | lead | server/**、assets/js/app.js、tools/validate.mjs、docs/** | 双设备真实 E2E（本地站点↔隧道↔170 服务）10/10；线上双设备实测 | 停容器 + 回退端点 |
 | 14 | 审查（fresh reviewer 复核同步安全面）+ 验收包 v2 + 合入 main 自动部署 | lead | .ai/** | REVIEW/ACCEPTANCE 更新 | — |
 
 依赖：10 → 11/12 并行 → 13（需 Cloudflare 凭据）→ 14。
 人工门禁：Cloudflare API Token（Workers Scripts/KV/Routes 编辑 + 该域 DNS 编辑）由用户提供，存放 `/root/1/.secrets/cloudflare-zhencheng.env`（不入库）。
+
+### 执行记录（2026-12-15 同步服务落地）
+- 用户确认：域名 `dgsync.zhencheng.win`；Docker 跑在 170；Go/Node 选镜像小的 → Go（scratch 镜像 14.6MB；Node 基础镜像 >100MB）；SQLite。
+- 实现：`server/`（Go 1.24 + modernc.org/sqlite，静态二进制 9.7MB；API 契约同 SPEC §14，原子 CAS/限流/CORS/清理/每日备份/health）。
+  部署：`/root/1/dgsync`（compose + data + backups），容器 `dg-sync` 仅 LAN 监听 `192.168.31.170:8787`；Tunnel 现有 `dgsync.zhencheng.win` 指向该端口。
+- 验证：curl 契约 13 项；真实 E2E（本地站点↔Tunnel↔170）10/10（A 生成码→ch01→B 绑定→ch03 合并→A 刷新拉取）；CORS 仅生产源。
+- 测试数据已清理；测试临时目录已删除；Go 工具链保留在 `/root/1/.tools/go1.24`（重建用，可删）。
