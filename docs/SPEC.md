@@ -16,7 +16,7 @@
 ## 2. 非目标
 
 - 不做账号体系/用户注册；不收集任何个人信息（进度仅存本机 localStorage）；不做视频；不做付费内容。
-- **v1.1 修订**：提供**可选**的多设备同步（Cloudflare Worker + KV，无账号，同步码即凭证，可随时关闭），
+- **v1.1 修订**：提供**可选**的多设备同步（Cloudflare Worker + D1，无账号，同步码即凭证，可随时关闭），
   同步失败不影响本地学习。除此唯一端点和用户主动开启的同步外，无其他后端/外联。
 - 不引入任何外部 CDN（字体/JS 库/图标库全部本地或内联；中国大陆访问 GitHub Pages 可能较慢，**资源**必须零外链，
   唯一例外是 §14 的同步 API 端点）。
@@ -277,17 +277,18 @@ dark: --bg:#0B1220 --bg-soft:#0E1729 --card:#121C30 --card-2:#182338
 
 ## 14. v1.1 修订：多设备进度同步（2026-12-15）
 
-> 用户 2026-12-15 明确选择「方案 B：Cloudflare Worker + KV 自动同步」（结论已记录）。
+> 用户 2026-12-15 明确选择「方案 B：Cloudflare Worker 自动同步」（实现采用 D1 存储，原因见 14.1；结论已记录）。
 > 本节是对 v1 非目标与零外链约束的**受控修订**，其余契约不变。
 
 ### 14.1 架构与边界
 
-- 同步服务：Cloudflare Worker（`worker/sync-worker.js`）+ KV（binding `DG_KV`），部署于 `https://sync.zhencheng.win`。
+- 同步服务：Cloudflare Worker（`worker/sync-worker.js`）+ **D1（SQLite，binding `DG_DB`，原子 CAS）**，部署于 `https://sync.zhencheng.win`。
+  选择一个存储实现说明：初版设计为 KV，但 KV 跨边缘最终一致无法原子判重，极端情况下会静默覆盖另一台设备的进度；改用 D1 主库 + `INSERT OR IGNORE`/`UPDATE ... WHERE rev=?` 原子 CAS，根除静默覆盖（用户 2026-12-15 选择的「Cloudflare Worker 自动同步」方案不变，仍在免费额度内）。
 - 该端点是**唯一允许的外部请求**（validate 项 6 白名单，§10）；其余资源仍零外链、零第三方依赖。
 - 站点继续离线优先：localStorage `dg.v1` 是唯一真相源，同步只做合并；同步失败/关闭时本地功能完全不受影响。
 - 同步标识：10 位 base32（`A–Z2–7`）随机「同步码」，存 localStorage `dg.sync`。同步码即凭证，**无账号、无密码、无个人信息**。
 - 同步数据：`completed` / `wrong` / `history` / `lastChapter`（**不含** theme、不含任何个人信息）。
-- 用户可随时「关闭同步」；关闭后不再向该端点发请求，已同步副本保留在服务端（KV 过期 180 天）。
+- 用户可随时「关闭同步」；关闭后不再向该端点发请求，已同步副本保留在服务端 180 天（每日 Cron 清理 `state.updated_at` 早于 180 天者；`rate` 计数行保留 48 小时）。
 
 ### 14.2 API 契约（冻结）
 
@@ -296,6 +297,10 @@ dark: --bg:#0B1220 --bg-soft:#0E1729 --card:#121C30 --card-2:#182338
 | `GET /api/pull?key=K` | key=10 位 base32 | `200 {ok:true, rev:int, data:object\|null, updatedAt:int}`；无记录 `rev:0, data:null` |
 | `POST /api/push` | JSON `{key, baseRev:int, data:object}` | `200 {ok:true, rev:int}`；`baseRev` 与存储 rev 不符 → `409 {ok:false, conflict:true, rev, data}` |
 | `OPTIONS /api/*` | 预检 | `204` + CORS 头 |
+
+- 存储：D1 表 `state(k TEXT PRIMARY KEY, rev INTEGER, data TEXT, updated_at INTEGER)` 与 `rate(k, hour, n)`；
+  首次写入 `INSERT ... ON CONFLICT DO NOTHING`，递增写入 `UPDATE ... WHERE k=? AND rev=?`（`meta.changes` 为 0 即冲突 → 409 返回当前行），限流 `UPSERT ... RETURNING n`。
+- 清理：Worker `scheduled` 每日执行（`state` >180 天、`rate` >48 小时）；`rate` 表无 TTL。
 | 错误 | — | `400` 参数/JSON 非法；`413` 请求体 >64KB；`405` 方法不允许；`429` 频率超限 |
 
 - CORS：仅允许站点源（生产 `https://diangong.zhencheng.win`；本地开发源由 Worker 变量 `ALLOWED_ORIGINS` 控制）。
@@ -317,7 +322,7 @@ dark: --bg:#0B1220 --bg-soft:#0E1729 --card:#121C30 --card-2:#182338
 
 - 页面初始化后（同步已开启）拉取一次并合并；本地变更后 2.5s 防抖推送；页面隐藏 `pagehide` 时尽力冲刷。
 - 网络失败：状态显示“离线”，退避重试（15s/30s/60s/300s 封顶），`online` 事件立即重试；不阻塞任何学习功能。
-- 已知延迟：Cloudflare KV 跨区域最终一致（通常 ≤60s），UI 明示“多设备同步可能延迟约 1 分钟”。
+- 延迟：D1 主库读写一致（不使用读复制），同步延迟主要来自 2.5s 防抖与失败退避；UI 明示“同步通常在数秒内完成，网络不佳时自动重试”。
 
 ### 14.5 追加 AC
 
