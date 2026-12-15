@@ -2,33 +2,45 @@
  * 低压电工课程 · 多设备进度同步 Worker（Cloudflare Workers，ES module）
  *
  * 契约来源：docs/SPEC.md §14.2（冻结基线 6049172）。
- * 存储：KV binding `DG_KV`
- *   - `s:<key>`          同步数据 `{rev, data, updatedAt}`，TTL 180 天（15552000s）
- *   - `r:<key>:<hour>`   每同步码每小时限流计数，TTL 2 小时（7200s）
+ * 存储：Cloudflare D1（SQLite，binding `DG_DB`），单条 SQL 原子 CAS，替代原 KV 实现。
  *
- * 隐私：不打日志（不输出数据/同步码/IP/UA），KV 只保存学习进度 JSON 与限流计数。
+ * 表结构（部署时必须先执行，Worker 不会自动建表）：
+ *   CREATE TABLE IF NOT EXISTS state (k TEXT PRIMARY KEY, rev INTEGER NOT NULL, data TEXT NOT NULL, updated_at INTEGER NOT NULL);
+ *   CREATE TABLE IF NOT EXISTS rate (k TEXT NOT NULL, hour INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(k, hour));
+ *
+ * 并发语义（无内存锁，依赖 D1 单条语句原子性）：
+ *   - 首次推送（baseRev=0）：`INSERT ... ON CONFLICT(k) DO NOTHING`；meta.changes=0 说明已有记录
+ *     → 读当前行返回 409，绝不覆盖。
+ *   - 递增推送（baseRev>0）：`UPDATE ... WHERE k=? AND rev=?`；meta.changes=0 说明 rev 不匹配
+ *     → 读当前行返回 409；若当前无记录（baseRev>0 但服务端为空）→ 409 {rev:0, data:null}，绝不写 rev=1 覆盖。
+ *   - 限流：`INSERT INTO rate ... ON CONFLICT(k,hour) DO UPDATE SET n=n+1 RETURNING n` 原子计数。
+ *   - D1 写操作在主库串行化，单条语句原子；因此跨 isolate 的相同 baseRev 并发推送也只会有一个成功。
+ *
+ * 隐私：不打日志（不输出数据/同步码/IP/UA）；D1 只保存学习进度 JSON 与限流计数。
  *
  * 约定：
  *   - key 必须匹配 `^[A-Z2-7]{10}$`（用 length 严格校验，避免 `$` 匹配末尾换行）。
  *   - `updatedAt` 为写入时刻的 Unix 毫秒时间戳（Date.now()）。
- *   - 409 不写入；KV 无记录时首次 push 强制 rev=1。
- *   - KV 最终一致：同 isolate 内用按 key 的内存串行锁避免并发 push 静默覆盖；
- *     跨 isolate/边缘节点仍依赖 KV 的最终一致性（见 README 与交付报告）。
+ *   - 任何 D1 异常/表缺失/数据损坏 → 500 {ok:false, error:'db_error'}（原 KV 实现的 kv_error 已改名）。
+ *   - 表不存在时返回 500 db_error；部署时按 worker/README.md 先执行 schema。
  */
 
 const SYNC_KEY_RE = /^[A-Z2-7]{10}$/;
 const MAX_BODY_BYTES = 64 * 1024; // 请求体上限 64KB
-const DATA_TTL_SECONDS = 15552000; // 180 天
-const RATE_TTL_SECONDS = 7200; // 2 小时
 const DEFAULT_RATE_LIMIT = 120; // 每同步码每小时请求上限
 const HOUR_MS = 60 * 60 * 1000;
-const DATA_PREFIX = 's:';
-const RATE_PREFIX = 'r:';
+
+/** 与 README 的 schema 保持一致；Fake D1 测试按这些模板识别语句。 */
+const SQL = {
+  insertFirst:
+    'INSERT INTO state(k,rev,data,updated_at) VALUES(?,1,?,?) ON CONFLICT(k) DO NOTHING',
+  casUpdate: 'UPDATE state SET rev=rev+1, data=?, updated_at=? WHERE k=? AND rev=?',
+  selectState: 'SELECT rev, data, updated_at FROM state WHERE k=?',
+  rateUpsert:
+    'INSERT INTO rate(k,hour,n) VALUES(?,?,1) ON CONFLICT(k,hour) DO UPDATE SET n=n+1 RETURNING n',
+};
 
 const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
-
-/** 同 isolate 内按同步码串行化 push 的读-改-写；防止同一 isolate 并发推送静默覆盖。 */
-const PUSH_LOCKS = new Map();
 
 /** 校验同步码：10 位 base32（A–Z、2–7）。 */
 function isValidKey(key) {
@@ -120,64 +132,49 @@ function resolveRateLimit(env) {
 }
 
 /**
- * 每同步码每小时最多 RATE_LIMIT 次（非原子读改写，可接受）：
- * 计数键 `r:<key>:<hourEpoch>`，TTL 2 小时。
- * 返回 429 响应表示超限，返回 null 表示放行。
+ * 每同步码每小时最多 RATE_LIMIT 次：D1 原子 UPSERT 自增并 RETURNING 新值。
+ * 返回 429 响应表示超限，返回 null 表示放行；计数含 409/429，不含 OPTIONS/400/413。
  */
 async function enforceRateLimit(env, key, origin) {
   const limit = resolveRateLimit(env);
   const now = Date.now();
-  const hourEpoch = Math.floor(now / HOUR_MS);
-  const counterKey = `${RATE_PREFIX}${key}:${hourEpoch}`;
-  const raw = await env.DG_KV.get(counterKey);
-  let previous = 0;
-  if (raw !== null && raw !== undefined) {
-    const parsed = Number.parseInt(String(raw), 10);
-    if (Number.isFinite(parsed) && parsed > 0) previous = parsed;
+  const hour = Math.floor(now / HOUR_MS);
+  const row = await env.DG_DB.prepare(SQL.rateUpsert).bind(key, hour).first();
+  if (!isPlainObject(row) || !Number.isSafeInteger(row.n) || row.n < 1) {
+    throw new Error('invalid rate row');
   }
-  const count = previous + 1;
-  await env.DG_KV.put(counterKey, String(count), { expirationTtl: RATE_TTL_SECONDS });
-  if (count > limit) {
+  if (row.n > limit) {
     const retryAfter = Math.max(1, 3600 - Math.floor((now % HOUR_MS) / 1000));
     return errorResponse(429, 'rate_limited', origin, { 'retry-after': String(retryAfter) });
   }
   return null;
 }
 
-/** 读取并校验 KV 中的同步记录；无记录返回 null；记录损坏抛错（→ 500 kv_error）。 */
-async function readStored(env, key) {
-  const raw = await env.DG_KV.get(`${DATA_PREFIX}${key}`);
-  if (raw === null || raw === undefined) return null;
-  if (typeof raw !== 'string') throw new Error('unexpected KV value type');
+/** 校验 state 行：rev>=1 的整数、data 为 JSON 对象字符串、updated_at 毫秒整数。 */
+function parseStateRow(row) {
+  if (!isPlainObject(row)) throw new Error('invalid state row');
+  const { rev, data, updated_at: updatedAt } = row;
+  if (!Number.isSafeInteger(rev) || rev < 1) throw new Error('invalid state rev');
+  if (!Number.isSafeInteger(updatedAt) || updatedAt < 0) throw new Error('invalid state updated_at');
+  if (typeof data !== 'string') throw new Error('invalid state data');
   let parsed;
   try {
-    parsed = JSON.parse(raw);
+    parsed = JSON.parse(data);
   } catch {
-    throw new Error('corrupt KV record');
+    throw new Error('corrupt state data');
   }
-  if (
-    !isPlainObject(parsed) ||
-    !Number.isSafeInteger(parsed.rev) ||
-    parsed.rev < 1 ||
-    !Number.isSafeInteger(parsed.updatedAt) ||
-    parsed.updatedAt < 0 ||
-    !isPlainObject(parsed.data)
-  ) {
-    throw new Error('invalid KV record');
-  }
-  return { rev: parsed.rev, data: parsed.data, updatedAt: parsed.updatedAt };
+  if (!isPlainObject(parsed)) throw new Error('state data must be a JSON object');
+  return { rev, data: parsed, updatedAt };
 }
 
-async function writeStored(env, key, record) {
-  await env.DG_KV.put(`${DATA_PREFIX}${key}`, JSON.stringify(record), {
-    expirationTtl: DATA_TTL_SECONDS,
-  });
+/** 读取当前 state 行；无记录返回 null；行损坏抛错（→ 500 db_error）。 */
+async function selectState(env, key) {
+  const row = await env.DG_DB.prepare(SQL.selectState).bind(key).first();
+  if (row === null || row === undefined) return null;
+  return parseStateRow(row);
 }
 
-/**
- * 读取请求体，硬上限 64KB：先看 Content-Length，再流式累计字节数；
- * 超限立即取消读取并返回 { tooLarge: true }，不会把整个大 body 读进内存。
- */
+/** 读取请求体，硬上限 64KB：先看 Content-Length，再流式累计字节数。 */
 async function readBodyWithLimit(request, limit) {
   const declared = request.headers.get('content-length');
   if (declared !== null && declared !== '') {
@@ -242,26 +239,22 @@ async function parseJsonBody(request) {
   }
 }
 
-/** 同 isolate 内按 key 串行执行 fn（push 的读-改-写临界区）。 */
-async function withKeyLock(key, fn) {
-  while (PUSH_LOCKS.has(key)) {
-    try {
-      await PUSH_LOCKS.get(key);
-    } catch {
-      /* 前一个临界区异常也继续排队 */
-    }
+/** 读取 D1 run() 结果里的 meta.changes；缺失/异常直接抛错（→ 500）。 */
+function changesOf(result) {
+  if (!isPlainObject(result) || !isPlainObject(result.meta)) {
+    throw new Error('unexpected D1 result');
   }
-  let release;
-  const gate = new Promise((resolve) => {
-    release = resolve;
-  });
-  PUSH_LOCKS.set(key, gate);
-  try {
-    return await fn();
-  } finally {
-    if (PUSH_LOCKS.get(key) === gate) PUSH_LOCKS.delete(key);
-    release();
-  }
+  const changes = result.meta.changes;
+  if (!Number.isSafeInteger(changes) || changes < 0) throw new Error('unexpected D1 changes');
+  return changes;
+}
+
+function conflictResponse(stored, origin) {
+  return jsonResponse(
+    { ok: false, conflict: true, rev: stored.rev, data: stored.data },
+    409,
+    origin,
+  );
 }
 
 /** GET /api/pull?key=K */
@@ -272,7 +265,7 @@ async function handlePull(url, env, origin) {
   const limited = await enforceRateLimit(env, key, origin);
   if (limited) return limited;
 
-  const stored = await readStored(env, key);
+  const stored = await selectState(env, key);
   if (stored === null) {
     return jsonResponse({ ok: true, rev: 0, data: null, updatedAt: 0 }, 200, origin);
   }
@@ -304,32 +297,45 @@ async function handlePush(request, env, origin) {
   const limited = await enforceRateLimit(env, key, origin);
   if (limited) return limited;
 
-  return withKeyLock(key, async () => {
-    const stored = await readStored(env, key);
-    if (stored === null) {
-      // 无记录：丢弃客户端 baseRev，首次写入固定 rev=1（SPEC §14.2）。
-      await writeStored(env, key, { rev: 1, data, updatedAt: Date.now() });
+  const now = Date.now();
+  const dataText = JSON.stringify(data);
+
+  if (baseRev === 0) {
+    // 首次推送：单条原子 INSERT-OR-IGNORE。并发/已有记录 → changes=0 → 读当前行 409，绝不覆盖。
+    const result = await env.DG_DB.prepare(SQL.insertFirst).bind(key, dataText, now).run();
+    const changes = changesOf(result);
+    if (changes === 1) {
       return jsonResponse({ ok: true, rev: 1 }, 200, origin);
     }
-    if (baseRev !== stored.rev) {
-      // 冲突：不写入，返回服务端当前 rev 与 data，供客户端合并后重推。
-      return jsonResponse(
-        { ok: false, conflict: true, rev: stored.rev, data: stored.data },
-        409,
-        origin,
-      );
-    }
-    const nextRev = stored.rev + 1;
-    await writeStored(env, key, { rev: nextRev, data, updatedAt: Date.now() });
-    return jsonResponse({ ok: true, rev: nextRev }, 200, origin);
-  });
+    if (changes !== 0) throw new Error('unexpected insert changes');
+    const stored = await selectState(env, key);
+    if (stored === null) throw new Error('insert ignored but state row missing');
+    return conflictResponse(stored, origin);
+  }
+
+  // 递增推送：单条原子 CAS（baseRev 必须等于当前 rev）。changes=0 → 读当前行 409。
+  const result = await env.DG_DB
+    .prepare(SQL.casUpdate)
+    .bind(dataText, now, key, baseRev)
+    .run();
+  const changes = changesOf(result);
+  if (changes === 1) {
+    return jsonResponse({ ok: true, rev: baseRev + 1 }, 200, origin);
+  }
+  if (changes !== 0) throw new Error('unexpected update changes');
+  const stored = await selectState(env, key);
+  if (stored === null) {
+    // baseRev>0 但服务端无记录：服务端当前为 rev 0 / 无数据 → 409；绝不写 rev=1 覆盖。
+    return jsonResponse({ ok: false, conflict: true, rev: 0, data: null }, 409, origin);
+  }
+  return conflictResponse(stored, origin);
 }
 
 export default {
   /**
    * Cloudflare Worker 入口。
    * @param {Request} request
-   * @param {{ DG_KV: KVNamespace, ALLOWED_ORIGINS?: string, RATE_LIMIT?: string }} env
+   * @param {{ DG_DB: D1Database, ALLOWED_ORIGINS?: string, RATE_LIMIT?: string }} env
    */
   async fetch(request, env) {
     let origin = null;
@@ -339,7 +345,7 @@ export default {
       const path = url.pathname;
       const method = request.method;
 
-      // 预检：OPTIONS /api/* → 204 + CORS 头（不消耗限流配额）。
+      // 预检：OPTIONS /api/* → 204 + CORS 头（不消耗限流配额，不访问 D1）。
       if (method === 'OPTIONS') {
         if (path.startsWith('/api/')) return preflightResponse(origin);
         return errorResponse(404, 'not_found', origin);
@@ -357,8 +363,8 @@ export default {
 
       return errorResponse(404, 'not_found', origin);
     } catch {
-      // 任何 KV 异常（或未预期异常）都返回 JSON 500；不打日志，避免泄露同步码/数据。
-      return errorResponse(500, 'kv_error', origin);
+      // D1 异常（表缺失/超限/连接失败/行损坏等）统一 500 db_error；不打日志，避免泄露同步码/数据。
+      return errorResponse(500, 'db_error', origin);
     }
   },
 };

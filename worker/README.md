@@ -1,51 +1,92 @@
-# 同步 Worker（Cloudflare Workers + KV）
+# 同步 Worker（Cloudflare Workers + D1）
 
-低压电工课程「多设备进度同步」的后端：一个无状态 Cloudflare Worker，把学习进度 JSON 存进 KV。
-契约见 [`docs/SPEC.md` §14](../docs/SPEC.md)；站点始终离线优先，同步失败不影响本地学习。
+低压电工课程「多设备进度同步」的后端：一个无状态 Cloudflare Worker + Cloudflare D1（SQLite），
+用**单条 SQL 原子 CAS** 做 rev 冲突检测。契约见 [`docs/SPEC.md` §14](../docs/SPEC.md)；
+站点始终离线优先，同步失败不影响本地学习。
 
 - 端点：`https://sync.zhencheng.win`（`ALLOWED_ORIGINS` 仅放行站点源 `https://diangong.zhencheng.win`）
 - 实现：`sync-worker.js`（ES module，`export default { fetch(request, env) }`）；配置：`wrangler.toml`
-- KV binding：`DG_KV`
-  - `s:<同步码>`：`{rev, data, updatedAt}`，TTL 180 天（`expirationTtl: 15552000`）
-  - `r:<同步码>:<小时时间戳>`：每小时限流计数，TTL 2 小时（`7200`）
-- 隐私：Worker 不打印日志、不记录 IP/UA；KV 只存学习进度与限流计数，不含任何个人信息。
+- 存储：D1 binding `DG_DB`（database_name `dg-sync`），两张表：
+
+  ```sql
+  CREATE TABLE IF NOT EXISTS state (k TEXT PRIMARY KEY, rev INTEGER NOT NULL, data TEXT NOT NULL, updated_at INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS rate (k TEXT NOT NULL, hour INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(k, hour));
+  ```
+
+  - `state`：每个同步码一行。`k` = 10 位同步码，`rev` 单调递增，`data` = 学习进度 JSON 文本，
+    `updated_at` = 写入时刻 Unix **毫秒**。
+  - `rate`：每个同步码每小时一行。`hour` = Unix 小时序号（`floor(Date.now()/3600000)`），`n` = 该小时请求计数。
+- 隐私：Worker 不打印日志、不记录 IP/UA；D1 只存学习进度与限流计数，不含任何个人信息。
 
 ## API 速查
 
 | 方法/路径 | 请求 | 响应 |
 | --- | --- | --- |
 | `GET /api/pull?key=K` | key = 10 位 base32（`^[A-Z2-7]{10}$`） | `200 {ok:true, rev, data, updatedAt}`；无记录 `rev:0, data:null, updatedAt:0` |
-| `POST /api/push` | JSON `{key, baseRev:int, data:object}`，≤64KB | `200 {ok:true, rev}`；`baseRev` 与存储不符 → `409 {ok:false, conflict:true, rev, data}`（不写入） |
+| `POST /api/push` | JSON `{key, baseRev:int, data:object}`，≤64KB | `200 {ok:true, rev}`；否则 `409 {ok:false, conflict:true, rev, data}`（不写入） |
 | `OPTIONS /api/*` | 预检 | `204` + CORS 头（不回 body） |
 
-- 错误统一为 `{ok:false, error:'<code>'}`：`400`（`invalid_key` / `invalid_json` / `invalid_body` / `invalid_base_rev` / `invalid_data`）、`413 payload_too_large`、`405 method_not_allowed`、`404 not_found`、`429 rate_limited`、`500 kv_error`。
-- 限流：每同步码每小时 `RATE_LIMIT` 次（默认 120；`OPTIONS`、非法 key、400/413 请求不计数；409 与 429 计数）；超限 `429` 并带 `Retry-After`。如需调整，在 `wrangler.toml` 的 `[vars]` 增加 `RATE_LIMIT = "120"`。
+push 的 rev 规则（存储无记录时按 rev=0 看待）：
+
+| 情形 | 行为 |
+| --- | --- |
+| `baseRev=0` 且无记录 | `INSERT ... ON CONFLICT(k) DO NOTHING` → 写入 `rev=1`，返回 `{ok:true, rev:1}` |
+| `baseRev` 等于当前 `rev`（≥1） | `UPDATE ... WHERE k=? AND rev=?` → `rev+1`，返回 `{ok:true, rev:baseRev+1}` |
+| 其他（含已有记录时的 `baseRev=0`、无记录时的 `baseRev>0`） | **不写入**，返回 `409 {ok:false, conflict:true, rev, data}`；无记录时为 `{rev:0, data:null}` |
+
+- 错误统一为 `{ok:false, error:'<code>'}`：`400`（`invalid_key` / `invalid_json` / `invalid_body` / `invalid_base_rev` / `invalid_data`）、`413 payload_too_large`、`405 method_not_allowed`、`404 not_found`、`429 rate_limited`、`500 db_error`。
+- `500 db_error`：D1 异常/表缺失/行损坏/绑定缺失统一返回（原 KV 版的 `kv_error` 已改名；客户端按 HTTP 状态处理即可）。**表不存在时不会自动建表，先执行下方 schema**。
+- 限流：每同步码每小时 `RATE_LIMIT` 次（默认 120）；`OPTIONS`、非法 key、400/413 不计数；409 与 429 计数。
+  计数用 D1 原子 UPSERT（`ON CONFLICT(k,hour) DO UPDATE SET n=n+1 RETURNING n`）；超限 `429` + `Retry-After`。
+  如需调整，在 `wrangler.toml` 的 `[vars]` 增加 `RATE_LIMIT = "120"`。
 - CORS：仅回显 `ALLOWED_ORIGINS`（逗号分隔）内的 Origin，否则不带头；始终 `Vary: Origin`。
 - 响应头：`Cache-Control: no-store`、`Content-Type: application/json; charset=utf-8`、`X-Content-Type-Options: nosniff`。
-- `updatedAt` 为写入时刻的 Unix **毫秒**时间戳（`Date.now()`）；`rev` 单调递增，KV 无记录时首次 push 固定从 `1` 开始。
-- 冲突：`409` 不写入；客户端先合并远端 `data`，再以返回的 `rev` 作为 `baseRev` 重推（SPEC §14.3）。
-- 并发：同 isolate 内同一同步码的 push 用内存串行锁排队，并发相同 `baseRev` 的第二次必得 `409`；KV 跨边缘最终一致（通常 ≤60s，见下）。
+- `updatedAt` 为写入时刻的 Unix **毫秒**时间戳（`Date.now()`）；`rev` 单调递增。
+- 冲突：`409` 不写入；客户端先合并远端 `data`（无记录时 `data:null`，合并为空操作），再以返回的 `rev` 作 `baseRev` 重推（SPEC §14.3）。
+- 并发：不使用内存锁；首次 push 用 `INSERT ... DO NOTHING` 的 `meta.changes` 判成败，递增 push 用
+  `UPDATE ... WHERE k=? AND rev=?` 的 `meta.changes` 判成败，`0` 即冲突（读当前行返回 409）。
+  D1 单条 SQL 原子、写操作在主库串行化，跨 isolate 并发也不会静默覆盖。
+- 存储无 TTL：D1 不自动过期；180 天保留/限流计数清理见「轮换与删除」。
 
 ## 部署
 
 前置：Cloudflare 账号；`zhencheng.win` 已接入 Cloudflare；Node 20+；下方权限的 API Token。
 
-1. 建 KV namespace 并记下返回的 `id`：
+1. 建 D1 数据库并记下返回的 `database_id`（可选 `--location apac` 指定主库区域）：
 
    ```bash
-   npx wrangler kv namespace create DG_KV
+   npx wrangler d1 create dg-sync
    ```
 
-2. 把 `wrangler.toml` 中 `REPLACE_WITH_KV_NAMESPACE_ID` 换成该 id。
+2. 把 `wrangler.toml` 中 `REPLACE_WITH_D1_DATABASE_ID` 换成该 `database_id`。
 
-3. 配置 Token（环境变量/密码管理器，勿入库；多账号时显式指定 Account）：
+3. 执行 schema（**必须在首次请求前**；Worker 不会自动建表）：
+
+   ```bash
+   cat > /tmp/dg-sync-schema.sql <<'SQL'
+   CREATE TABLE IF NOT EXISTS state (k TEXT PRIMARY KEY, rev INTEGER NOT NULL, data TEXT NOT NULL, updated_at INTEGER NOT NULL);
+   CREATE TABLE IF NOT EXISTS rate (k TEXT NOT NULL, hour INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(k, hour));
+   SQL
+   npx wrangler d1 execute dg-sync --remote --file=/tmp/dg-sync-schema.sql
+   ```
+
+   也可用 `--command "CREATE TABLE ...; CREATE TABLE ...;"`（`;` 分隔的多条语句）。校验：
+
+   ```bash
+   npx wrangler d1 execute dg-sync --remote --command "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('state','rate')"
+   # 期望返回 state、rate 两行
+   ```
+
+   本地开发可用 `--local`（如 `npx wrangler d1 execute dg-sync --local --file=/tmp/dg-sync-schema.sql`）。
+
+4. 配置 Token（环境变量/密码管理器，勿入库；多账号时显式指定 Account）：
 
    ```bash
    export CLOUDFLARE_API_TOKEN=...
    export CLOUDFLARE_ACCOUNT_ID=...   # 可选
    ```
 
-4. 部署（`worker/` 目录下）：
+5. 部署（`worker/` 目录下）：
 
    ```bash
    npx wrangler deploy
@@ -53,7 +94,7 @@
 
    输出应包含路由 `sync.zhencheng.win/*`；`workers_dev = false` 表示不暴露 `*.workers.dev`。
 
-5. 冒烟验证：
+6. 冒烟验证：
 
    ```bash
    curl -si 'https://sync.zhencheng.win/api/pull?key=AAAAAAAAAA' \
@@ -85,48 +126,86 @@ curl -sS -X POST "https://api.cloudflare.com/client/v4/zones/$ZONE_ID/dns_record
 
 ### Token 权限
 
-用自定义 API Token（或 "Edit Cloudflare Workers" 模板 + DNS 权限），至少包含：
+用自定义 API Token（或 "Edit Cloudflare Workers" 模板 + D1 + DNS 权限），至少包含：
 
 | 权限 | 用途 |
 | --- | --- |
 | Account · Workers Scripts:Edit | 部署/删除 Worker |
-| Account · Workers KV Storage:Edit | 建/删 KV namespace，读写/删除 key |
+| Account · D1:Edit | 建/删 D1 数据库、执行 schema 与查询、Worker 绑定读写 |
 | Account · Workers Routes:Edit | 管理 Worker 路由 |
 | Zone · Zone:Read | 解析 `zone_name` 与路由 |
 | Zone · DNS:Edit | 建/改/删 `sync` 的 A 记录（如由本流程管理） |
 
-Account 资源限定为对应账号，Zone 资源限定为 `zhencheng.win`。
+Account 资源限定为对应账号，Zone 资源限定为 `zhencheng.win`。不再需要 Workers KV Storage:Edit（本方案已无 KV）。
 
 ## 轮换与删除
 
-- **换同步码**（用户侧）：站点内生成新同步码即完成轮换，旧码不再被客户端使用；旧数据 180 天后自动过期。需要立即清除旧码数据：
+- **换同步码**（用户侧）：站点内生成新同步码即完成轮换，客户端不再使用旧码；旧码在服务端的数据不会自动过期，需要时手动清理：
 
   ```bash
-  npx wrangler kv key delete --binding=DG_KV --remote "s:<旧同步码>"
+  npx wrangler d1 execute dg-sync --remote --command "DELETE FROM state WHERE k='<旧同步码>'"
+  npx wrangler d1 execute dg-sync --remote --command "DELETE FROM rate WHERE k='<旧同步码>'"
   ```
 
-- **查看/删除单个同步码数据**：`npx wrangler kv key get --binding=DG_KV --remote "s:<同步码>"`；限流键 `r:<同步码>:*` 2 小时后自动过期，无需清理。
-- **下线同步服务**：站点关闭同步入口（客户端停止发请求）→ `npx wrangler delete`（删 Worker 与路由）→ 删除 `sync` 的 A 记录 → 不再使用时删 KV：
+- **查看单个同步码**：
 
   ```bash
-  npx wrangler kv namespace delete --namespace-id <KV_NAMESPACE_ID>
+  npx wrangler d1 execute dg-sync --remote --command "SELECT k, rev, updated_at FROM state WHERE k='<同步码>'"
+  npx wrangler d1 execute dg-sync --remote --command "SELECT * FROM rate WHERE k='<同步码>' ORDER BY hour DESC"
+  ```
+
+- **定时清理（可选，D1 无 TTL）**：
+
+  ```bash
+  # 清理 48 小时前的限流计数（hour 为 Unix 小时序号）
+  npx wrangler d1 execute dg-sync --remote --command "DELETE FROM rate WHERE hour < CAST(strftime('%s','now') AS INTEGER)/3600 - 48"
+  # 清理 180 天未更新的同步数据（updated_at 为 Unix 毫秒，对应原 KV 的 180 天保留）
+  npx wrangler d1 execute dg-sync --remote --command "DELETE FROM state WHERE updated_at < (CAST(strftime('%s','now') AS INTEGER) - 180*86400) * 1000"
+  ```
+
+  目前未内置 Cron Trigger；如需自动 180 天过期，可加定时任务执行上述 SQL。
+
+- **下线同步服务**：站点关闭同步入口（客户端停止发请求）→ `npx wrangler delete`（删 Worker 与路由）→ 删除 `sync` 的 A 记录 → 删 D1：
+
+  ```bash
+  npx wrangler d1 delete dg-sync   # 会提示确认；--skip-confirmation 可跳过
   ```
 
   用户本地学习记录不受影响。
 
 ## 费用（Cloudflare 免费额度）
 
-- Workers 免费：10 万请求/天；KV 免费：10 万读/天、1 千写/天、1 千删除/天、1 GB 存储。
-- 注意：每次计限流请求写 1 次计数（`r:*`，含被限流的请求），每次 push 另写 1 次数据（`s:*`）。
-  免费额度下先触顶的是 KV 写：总计约 1000 次计限流请求/天，或约 500 次推送/天。个人/小范围使用足够；
-  流量变大需升级 Workers Paid 或调整计数实现。
-- 已知限制：KV 是最终一致存储（跨区域通常 ≤60s），不是强一致 CAS；同 isolate 并发已串行化，
-  但跨边缘的并发 push 仍可能因读到旧 rev 而都返回 200（静默覆盖）。客户端推送前先拉取合并、
-  409 后重推可降低概率，但不能完全消除；若未来需要严格线性一致，应换 Durable Objects / D1。
+- Workers 免费：10 万请求/天。
+- D1 免费（Workers Free）：500 万行读/天、10 万行写/天、5 GB 存储、10 个数据库。
+- 估算：每次 pull ≈ 2 行读 + 1 行写（限流 UPSERT + state SELECT）；每次 push ≈ 2 行读 + 2 行写
+  （限流 UPSERT + state INSERT/UPDATE；冲突时多 1 行读）；429 仍写 1 行限流计数。
+  按 10 万请求/天，D1 写上限约在 5 万次 push 时触顶；读与存储远不构成瓶颈。个人使用远低于额度。
+- 免费额度用尽：D1 日读写超限会直接报错 → Worker 返回 `500 db_error`（客户端退避重试；UTC 0 点重置）；
+  升级 Workers Paid 可解除。D1 主库为单点（可用 `--location` 就近创建，延迟取决于到主库的 RTT）。
+
+## 一致性说明与已知限制
+
+- **为什么从 KV 换成 D1**：KV 跨边缘最终一致、没有原子 CAS，存在两处静默覆盖风险：
+  (a) 无记录分支在 `baseRev>0` 时写 `rev=1` 覆盖远端；(b) 跨 isolate 相同 `baseRev` 并发双 200。
+  D1 单条 SQL 原子、写操作在主库串行化，`INSERT OR IGNORE` / `UPDATE ... WHERE rev=?` 的
+  `meta.changes` 即 CAS 结果，上述两处丢数据问题被根除。
+- **读一致性**：本 Worker 不使用 D1 Sessions API/读复制，所有 SQL 都走主库（Cloudflare 文档：未用
+  Sessions API 时所有查询均由主库执行），因此读己之写、冲突时读到的当前行是权威快照。
+  若未来引入 Sessions API/读复制，需使用 `withSession('first-primary')` 保持同样保证。
+- **无记录 + `baseRev>0` → 409 `{rev:0, data:null}`**：不再像旧 KV 实现那样写 `rev=1`；按
+  「`baseRev` 与存储 rev 不符 → 409」处理，客户端合并（空操作）后以 `rev=0` 重推即可创建。
+- **无 TTL**：D1 不自动过期；关闭同步后服务端副本保留至手动删除或执行清理 SQL（见上）。
+- **限流**：按同步码计数（不记 IP/UA，隐私要求），持有同步码者可耗尽该码小时配额；`rate` 表按小时累积，建议定期清理。
+- **从 KV 版切换**：按计划 KV 版尚未部署（部署在集成步骤），通常无需迁移数据。若此前已部署过 KV：数据不会
+  自动迁移；D1 空库首次 `pull` 返回 rev 0，客户端会以本地进度以 `baseRev=0` 重推创建记录（各设备本地已有进度
+  会自然汇合），也可把 KV 导出后经 `d1 execute` 导入（当前未提供迁移脚本）。
+- **`db_error`**：D1 异常/表缺失/坏行统一 `500 {ok:false, error:'db_error'}`；先执行 schema 再发请求。
+- `updatedAt` 单位是 **毫秒**；`rev` 从 1 开始单调递增；pull 空记录 `rev=0`。
 
 ## 本地自测
 
-本次交付的契约测试脚本放在仓库外 `/tmp/sync-worker-test.mjs`（不入库），用内存 KV stub 覆盖全部契约：
+本次交付的契约测试脚本放在仓库外 `/tmp/sync-worker-test.mjs`（不入库），用语义真实的 FakeD1
+（按 SQL 模板识别、真实 changes/冲突/RETURNING 语义）覆盖全部契约与并发/CAS 场景：
 
 ```bash
 node --check worker/sync-worker.js

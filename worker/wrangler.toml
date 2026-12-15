@@ -1,4 +1,4 @@
-# 低压电工课程 · 多设备同步 Worker 部署配置（Cloudflare Workers + KV）
+# 低压电工课程 · 多设备同步 Worker 部署配置（Cloudflare Workers + D1）
 # 契约见 docs/SPEC.md §14；部署步骤见 worker/README.md。
 
 name = "dg-sync"
@@ -10,10 +10,11 @@ workers_dev = false
 # 允许的站点源（逗号分隔）；生产仅站点自身。本地联调可在末尾追加 http://localhost:8080。
 ALLOWED_ORIGINS = "https://diangong.zhencheng.win"
 
-[[kv_namespaces]]
-binding = "DG_KV"
-# 部署前替换为 `npx wrangler kv namespace create DG_KV` 返回的 id（lead 执行）。
-id = "REPLACE_WITH_KV_NAMESPACE_ID"
+[[d1_databases]]
+binding = "DG_DB"
+database_name = "dg-sync"
+# 部署前替换为 `npx wrangler d1 create dg-sync` 返回的 database_id（lead 执行）。
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
 
 [[routes]]
 pattern = "sync.zhencheng.win/*"
