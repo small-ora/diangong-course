@@ -67,3 +67,16 @@ validate 的 --stubs/--chapters/--bank 分段模式由 ui 在 3a 实现，供各
 - 2026-12-12 20:35：用户已在 profile 开通 dsh-opencode-go/deepseek-v4.1-flash，但子代理模型授权为会话级持久快照，
   本会话（创建时仅 qwen4-max）及其子代理树无法使用 flash（源码依据：dsh-tool-subagent/lib/model-selection-settings.js）。
   已写交接文档 .ai/diangong-course/HANDOFF.md：新顶层会话可记录新授权并继续 3a–3j；或经用户同意在本会话用 qwen4-max 子代理。
+
+## 第二阶段：多设备同步（SPEC v1.1，2026-12-15）
+
+| # | 主题 | Owner | 写范围 | 验证 | 回滚点 |
+| --- | --- | --- | --- | --- | --- |
+| 10 | SPEC v1.1 冻结（§14 同步契约 + AC13/14） | lead | docs/SPEC.md | 单独 commit = SPEC_BASE_2 | 5f42c23 |
+| 11 | Worker 端：`worker/sync-worker.js` + `wrangler.toml` + README（KV 绑定/路由/限流/CORS/409） | sync-worker 子代理 | worker/** | node 内联测试（stub Request/KV）+ 契约用例 | SPEC_BASE_2 |
+| 12 | 客户端：app.js 同步引擎（生成/绑定同步码、拉取/防抖推送/409 合并/退避重试/状态）+ 页脚入口与弹窗 UI + style.css + validate 白名单 | sync-client 子代理 | assets/js/app.js, assets/css/style.css, tools/validate.mjs | Playwright 双上下文 + route mock（AC13/14）+ validate 全量 | commit S12 |
+| 13 | 集成：部署 Worker（Cloudflare token）→ 站点端点联调 → 线上双设备实测 | lead | worker 部署/线上 | AC13/14 线上证据 | 删除 Worker/关闭同步 |
+| 14 | 审查（fresh reviewer 复核同步安全面）+ 验收包 v2 + 合入 main 自动部署 | lead | .ai/** | REVIEW/ACCEPTANCE 更新 | — |
+
+依赖：10 → 11/12 并行 → 13（需 Cloudflare 凭据）→ 14。
+人工门禁：Cloudflare API Token（Workers Scripts/KV/Routes 编辑 + 该域 DNS 编辑）由用户提供，存放 `/root/1/.secrets/cloudflare-zhencheng.env`（不入库）。
