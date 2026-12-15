@@ -3,7 +3,7 @@
 面向**低压电工作业（特种作业操作证）**理论 + 实操考试的自学网站：把枯燥的培训视频换成
 **结构化图文讲解 + 16 个可交互动画 + 320+ 题模拟题库 + 错题本 + 学习进度**。
 
-- 在线访问：<https://small-ora.github.io/diangong-course/>
+- 在线访问：<https://diangong.zhencheng.win/>（原 GitHub Pages 地址 `small-ora.github.io/diangong-course/` 自动跳转）
 - 纯静态、零依赖、零外部 CDN：手机/电脑浏览器直接打开即用，支持深色模式，学习记录保存在本机浏览器。
 
 ## 内容结构
