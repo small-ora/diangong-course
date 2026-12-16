@@ -52,6 +52,10 @@
   var SYNC_TIMEOUT_MS = 10000;
   var SYNC_BACKOFF_MS = [15000, 30000, 60000, 300000];
   var SYNC_CONFLICT_RETRIES = 3;
+  /* 同步功能总开关（2026-12-16 暂停服务，SPEC §14.6）：false = 隐藏页脚入口、不初始化同步、不发任何
+     同步请求（本机 dg.v1 学习数据不受影响，已绑定的 dg.sync 配置保留在本机）。后端恢复并把
+     dg-sync 域名指向新主机后，改回 true 重新部署即可续用原同步码。 */
+  var SYNC_FEATURE_ENABLED = false;
   /* 远端/本地数据里不允许作为 map 键的危险属性名（防原型污染） */
   var SYNC_UNSAFE_KEYS = ['__proto__', 'constructor', 'prototype'];
   function syncSafeKey(k) { return SYNC_UNSAFE_KEYS.indexOf(k) < 0; }
@@ -570,8 +574,10 @@
     return '<div class="footer-inner">' +
       '<p>本站为低压电工作业（特种作业操作证）考证自学辅助资料，依据公开培训大纲整理，不替代官方教材与培训机构课程。</p>' +
       '<p>考试题型、分值、时长以当地考试机构通知为准；电工作业具有危险性，实际操作须遵守安全规程并在具备资质与监护的条件下进行。</p>' +
-      syncEntryHTML() +
-      '<p class="footer-meta">纯静态 · 零依赖 · 学习记录默认仅保存在本机浏览器（localStorage）；多设备同步为可选功能，仅同步学习进度，不收集个人信息</p></div>';
+      (SYNC_FEATURE_ENABLED ? syncEntryHTML() : '') +
+      '<p class="footer-meta">' + (SYNC_FEATURE_ENABLED
+        ? '纯静态 · 零依赖 · 学习记录默认仅保存在本机浏览器（localStorage）；多设备同步为可选功能，仅同步学习进度，不收集个人信息'
+        : '纯静态 · 零依赖 · 学习记录仅保存在本机浏览器（localStorage），不上传任何数据') + '</p></div>';
   }
 
   /* ============================================================
@@ -2393,6 +2399,7 @@
     return { dot: 'on', entry: '已开启', status: '尚未同步' };
   }
   function syncEntryHTML() {
+    if (!SYNC_FEATURE_ENABLED) return '';
     var info = syncStatusInfo();
     return '<div class="sync-entry-row">' +
       '<button class="sync-entry" type="button" data-action="sync-open" aria-haspopup="dialog">' +
@@ -2937,6 +2944,7 @@
     }
   }
   function initSync() {
+    if (!SYNC_FEATURE_ENABLED) return;   /* 暂停期间：不读配置、不绑事件、不发任何同步请求 */
     if (syncState.inited) return;
     syncState.inited = true;
     loadSyncConfig();
@@ -3102,6 +3110,7 @@
   }
 
   function openSyncModal() {
+    if (!SYNC_FEATURE_ENABLED) return;
     var trigger = (document.activeElement && document.activeElement.getAttribute &&
       document.activeElement.getAttribute('data-action') === 'sync-open')
       ? document.activeElement
