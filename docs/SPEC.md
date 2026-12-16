@@ -277,6 +277,8 @@ dark: --bg:#0B1220 --bg-soft:#0E1729 --card:#121C30 --card-2:#182338
 
 ## 14. 多设备进度同步（v1.2，2026-12-15）
 
+> **2026-12-16 暂停**：用户要求停止 170 上的 Docker 后端（「docker 不能跑在 170 上」），选择「同步先停着」。站点已隐藏「多设备同步」入口（`SYNC_FEATURE_ENABLED=false`），暂停期间不发任何同步请求，本机数据不受影响；服务端代码、镜像迁移包（`/root/1/dgsync/dg-sync-image.tar.gz`）与本节契约保留。恢复步骤见 `server/README.md`（加载镜像到其它 Docker 主机 → Tunnel 的 `dgsync` Public Hostname 指过去 → 前端开关改回 `true` 并部署）。
+
 > 用户 2026-12-15 选择「自动同步」方案；因家里已有服务器与 Cloudflare Tunnel，最终改为**家里服务器部署**（数据留在家、无需 Cloudflare API Token）。
 > 端点 `https://dgsync.zhencheng.win`（Cloudflare Tunnel → `192.168.31.170:8787`）；后端 **Go + SQLite**，Docker 运行在 170。
 > 本节是对 v1 非目标与零外链约束的**受控修订**，其余契约不变。
@@ -341,3 +343,4 @@ dark: --bg:#0B1220 --bg-soft:#0E1729 --card:#121C30 --card-2:#182338
 | v1 | 2026-12-12 | 初版（17 章/390 题/16 动画/考试/部署 Pages） |
 | v1.1 | 2026-12-15 | 多设备同步（Cloudflare Worker + D1）；域名 `diangong.zhencheng.win` |
 | v1.2 | 2026-12-15 | 同步服务改部署在家里服务器：Go + SQLite，Docker on 170，端点 `dgsync.zhencheng.win`；Worker + D1 降为备选（`worker/`） |
+| v1.3 | 2026-12-16 | 同步暂停：170 上的 Docker 后端停止并移除；站点入口隐藏（代码保留）；契约不变 |

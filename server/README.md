@@ -1,3 +1,5 @@
+> **2026-12-16 起暂停**：170 不再运行 Docker，后端已停止；站点入口已隐藏。恢复：把 `dg-sync-image.tar.gz` 在其它 Docker 主机 `docker load`（或按本文重新构建），`ports` 改为目标机 LAN IP，启动后把 Cloudflare Tunnel 的 `dgsync.zhencheng.win` Public Hostname 指到 `http://<目标机>:8787`，再把 `assets/js/app.js` 的 `SYNC_FEATURE_ENABLED` 改回 `true` 并部署站点。
+
 # dg-sync — 家里服务器同步后端（Go + SQLite，Docker）
 
 低压电工课程「多设备同步」的服务端。契约见 `docs/SPEC.md` §14（v1.2）。站点其它部分仍是纯静态。

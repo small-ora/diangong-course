@@ -88,3 +88,9 @@ validate 的 --stubs/--chapters/--bank 分段模式由 ui 在 3a 实现，供各
   部署：`/root/1/dgsync`（compose + data + backups），容器 `dg-sync` 仅 LAN 监听 `192.168.31.170:8787`；Tunnel 现有 `dgsync.zhencheng.win` 指向该端口。
 - 验证：curl 契约 13 项；真实 E2E（本地站点↔Tunnel↔170）10/10（A 生成码→ch01→B 绑定→ch03 合并→A 刷新拉取）；CORS 仅生产源。
 - 测试数据已清理；测试临时目录已删除；Go 工具链保留在 `/root/1/.tools/go1.24`（重建用，可删）。
+
+### 2026-12-16：同步暂停（用户指示）
+- 用户要求停掉 170 上的 Docker 后端（docker 不能跑在 170 上），并选择「同步先停着」。
+- 已执行：`docker compose down` + `docker rmi dg-sync:1`（170 运行中容器 = 0；docker daemon 保持；用户原有镜像未动）；镜像迁移包 `/root/1/dgsync/dg-sync-image.tar.gz`（4.3MB）与空库/备份保留。
+- 站点：`SYNC_FEATURE_ENABLED=false`——隐藏页脚「多设备同步」入口、暂停期间不初始化同步/不发任何请求；更新 README 与 SPEC §14 暂停说明（v1.3）。
+- `dgsync.zhencheng.win` 目前 502（Tunnel Public Hostname 仍指向 170:8787）；待恢复时改指新主机或在 Cloudflare 面板删除。
